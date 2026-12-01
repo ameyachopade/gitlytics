@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gitlytics"
-version = "0.9.1"
+version = "0.10.0"
 description = "Git Intelligence for Teams & AI Agents - persistent traffic vaults, pure-Git local analysis, local dashboard, and stdio MCP server."
 readme = "README.md"
 requires-python = ">=3.11"

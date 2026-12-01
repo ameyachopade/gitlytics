@@ -421,7 +421,8 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "title": "Analyze Local Git Repository Offline",
         "description": (
             "Run pure-Git local analysis (commit velocity, contributor share, bus factor, "
-            "high-churn file hotspots, and coding-agent fix prompt) with zero network or API calls."
+            "high-churn file hotspots, per-file contributors, recent commit evidence, and a "
+            "coding-agent fix prompt) with zero network or API calls."
         ),
         "inputSchema": {
             "type": "object",
@@ -547,7 +548,10 @@ class LocalMcpServer:
         if not self.data_dir.exists() or not self.data_dir.is_dir():
             return []
         files = []
-        for entry in sorted(self.data_dir.iterdir()):
+        # Sort by (len(stem), name) so yearly archives (traffic_2026.csv) are
+        # read before monthly archives (traffic_2026-11.csv) and fresher monthly
+        # rows win on duplicate (repository, date) keys.
+        for entry in sorted(self.data_dir.iterdir(), key=lambda f: (len(f.stem), f.name)):
             if entry.is_file() and _CSV_FILE_RE.match(entry.name):
                 try:
                     size = entry.stat().st_size
@@ -595,7 +599,10 @@ class LocalMcpServer:
         all_cols: set[str] = set()
         files_read = 0
         files_skipped = 0
-        for entry in sorted(self.data_dir.iterdir()):
+        # Sort by (len(stem), name) so yearly archives (traffic_2026.csv) are
+        # read before monthly archives (traffic_2026-11.csv) and fresher monthly
+        # rows win on duplicate (repository, date) keys.
+        for entry in sorted(self.data_dir.iterdir(), key=lambda f: (len(f.stem), f.name)):
             if not entry.is_file() or not _CSV_FILE_RE.match(entry.name):
                 continue
             if not _csv_archive_may_overlap_cutoff(entry.name, cutoff):
@@ -1133,11 +1140,13 @@ class LocalMcpServer:
                 if name == "analyze_local_repo":
                     from gitlytics.core.local_git import analyze_local_repo
 
+                    analyze_root_raw = (os.environ.get("GITLYTICS_ANALYZE_ROOT") or "").strip()
+                    analyze_root = Path(analyze_root_raw).expanduser().resolve() if analyze_root_raw else Path(os.getcwd()).resolve()
                     return _tool_result(
                         analyze_local_repo(
                             arguments.get("path") or ".",
                             days=int(arguments.get("days", 90)),
-                            allowed_root=Path(os.getcwd()).resolve(),
+                            allowed_root=analyze_root,
                         )
                     )
                 if name == "local_build_widget_embed":
@@ -1186,8 +1195,8 @@ class LocalMcpServer:
                     "serverInfo": {"name": "gitlytics", "version": __version__},
                     "instructions": (
                         "Local Gitlytics MCP server: query offline CSV vaults with local_vault_summary "
-                        "or local_query_csv_vault, and generate multiple README badges in 1 call via "
-                        "local_build_widget_batch."
+                        "or local_query_csv_vault, analyze local Git checkouts offline with analyze_local_repo, "
+                        "and generate multiple README badges in 1 call via local_build_widget_batch."
                     ),
                 },
             }

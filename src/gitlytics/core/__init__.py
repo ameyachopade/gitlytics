@@ -36,6 +36,7 @@ from .client import (
     format_auth_header,
     make_headers,
 )
+from .intelligence import build_churn_findings
 from .repos import (
     fetch_deep_stats_for_top,
     get_all_repos,
@@ -88,6 +89,7 @@ __all__ = [
     "StargazersRestrictedError",
     "TokenExpiredError",
     "build_tidy_rows",
+    "build_churn_findings",
     "fetch_deep_stats_for_top",
     "fetch_star_history",
     "fetch_traffic_data",

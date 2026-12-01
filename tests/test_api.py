@@ -12,6 +12,8 @@ Note: requires httpx2  →  pip install httpx2
 
 import io
 import json
+import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -607,3 +609,51 @@ class TestLibraryApiHardening:
                 headers={"x-upload-key": "secret-key"},
             )
         assert response.status_code == 200
+
+
+def _create_local_analysis_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_dir)], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Local Author"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "user.email", "local@example.com"],
+        check=True,
+    )
+    (repo_dir / "app.py").write_text("value = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "app.py"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "commit", "-m", "Add local app"],
+        check=True,
+        capture_output=True,
+    )
+
+
+class TestLocalAnalyzeEndpoint:
+    def test_local_analyze_post_returns_findings_within_workspace(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("GITLYTICS_TOKEN", raising=False)
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        monkeypatch.setenv("GITLYTICS_ANALYZE_ROOT", str(tmp_path))
+        _create_local_analysis_repo(tmp_path / "repo")
+
+        response = client.post(
+            "/api/local/analyze",
+            json={"path": "repo", "days": 90},
+            headers={"origin": "http://testserver"},
+        )
+
+        assert response.status_code == 200
+        finding = response.json()["findings"][0]
+        assert finding["file"] == "app.py"
+        assert finding["contributors"][0]["author"] == "Local Author"
+        assert finding["commits"][0]["subject"] == "Add local app"
+
+    def test_local_analyze_rejects_path_outside_workspace(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GITLYTICS_ANALYZE_ROOT", str(tmp_path))
+
+        response = client.post(
+            "/api/local/analyze",
+            json={"path": "..", "days": 90},
+            headers={"origin": "http://testserver"},
+        )
+
+        assert response.status_code == 400

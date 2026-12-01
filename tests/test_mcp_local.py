@@ -3,9 +3,27 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 
 from gitlytics.cli.parser import build_parser
 from gitlytics.mcp.server import LOCAL_TOOL_DEFINITIONS, LocalMcpServer, run_stdio_server
+
+
+def _create_local_repo(repo_dir):
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_dir)], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Local Author"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "user.email", "local@example.com"],
+        check=True,
+    )
+    (repo_dir / "app.py").write_text("value = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "app.py"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "commit", "-m", "Add local app"],
+        check=True,
+        capture_output=True,
+    )
 
 
 def test_no_local_mcp_tool_exposes_token_parameter():
@@ -15,6 +33,34 @@ def test_no_local_mcp_tool_exposes_token_parameter():
         assert "token" not in props
         assert "github_token" not in props
         assert "api_key" not in props
+
+
+def test_analyze_local_repo_mcp_returns_evidence_findings(tmp_path, monkeypatch):
+    monkeypatch.delenv("GITLYTICS_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    _create_local_repo(tmp_path / "repo")
+    monkeypatch.chdir(tmp_path)
+
+    result = LocalMcpServer().call_tool(
+        "analyze_local_repo",
+        {"path": "repo", "days": 90},
+    )
+
+    assert result["isError"] is False
+    finding = result["structuredContent"]["findings"][0]
+    assert finding["file"] == "app.py"
+    assert finding["contributors"][0]["author"] == "Local Author"
+    assert finding["commits"][0]["subject"] == "Add local app"
+    assert "why_it_matters" in finding
+
+
+def test_analyze_local_repo_description_mentions_evidence():
+    tool = next(
+        tool for tool in LOCAL_TOOL_DEFINITIONS if tool["name"] == "analyze_local_repo"
+    )
+
+    assert "per-file contributors" in tool["description"]
+    assert "recent commit evidence" in tool["description"]
 
 
 def test_local_query_csv_vault_reads_archived_csv_offline(tmp_path, monkeypatch):

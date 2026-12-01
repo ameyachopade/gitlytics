@@ -221,6 +221,10 @@ gitlytics stars owner/repo --token "ghp_your_token"
 gitlytics mcp --data-dir "./data"
 ```
 
+### Offline Local Git Intelligence
+
+The local `analyze_local_repo` MCP tool and dashboard Git tab inspect the checked-out repository without a GitHub token or network calls. Alongside the existing metrics, they return up to five frequently changed files with contributor shares, up to three recent commits per file, and a short explanation of why the file may deserve review. These are review signals, not claims that a file is defective.
+
 > **CLI output contract:** the traffic table and the success summary go to **stdout**; every error and warning goes to **stderr**. Exit codes are meaningful - `0` success, `1` runtime/upstream failure, `2` bad input - so `gitlytics fetch ... > out.csv` never mixes diagnostics into your data.
 > **Dashboard security:** `gitlytics dashboard` binds to `127.0.0.1` by default, does not promote ambient `GITHUB_TOKEN` automatically, and disables `--token`/`GITLYTICS_TOKEN` on `--public-bind` so remote users must authenticate with their own token. See [`SECURITY.md`](SECURITY.md) for details.
 

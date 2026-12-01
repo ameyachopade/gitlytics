@@ -433,7 +433,11 @@ def get_local_vault(request: Request):
     df = df.replace([float("inf"), float("-inf")], None).where(pd.notnull(df), None)
     traffic = build_react_payload(df, deep_stats=None)
 
-    repos = [str(item.get("name") or "") for item in traffic if item.get("name")]
+    repos = [
+        str(item.get("repository") or item.get("name") or "")
+        for item in traffic
+        if item.get("repository") or item.get("name")
+    ]
     return {
         "data_dir": str(data_dir),
         "repositories": repos,

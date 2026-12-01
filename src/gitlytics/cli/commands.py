@@ -223,6 +223,8 @@ def _cmd_analyze(args) -> None:
         return
 
     print(f"\nGitlytics Local Git Intelligence - {report['repo_name']} ({report['branch']})")
+    if report.get("is_shallow"):
+        print("Note: Shallow clone detected; commit velocity and bus factor reflect only available history.")
     print(
         f"Window: {report['days']}d | Commits: {report['total_commits']} "
         f"({report['commits_per_week']}/wk) | Authors: {report['active_authors']} | Bus Factor: {report['bus_factor']}"
@@ -231,7 +233,16 @@ def _cmd_analyze(args) -> None:
         print("\nTop Contributors:")
         for a in report["top_authors"][:5]:
             print(f"  - {a['author']}: {a['commits']} commits ({a['share_pct']}%)")
-    if report["hotspots"]:
+    if report.get("findings"):
+        print("\nFiles Worth Reviewing:")
+        for f in report["findings"][:5]:
+            changes_str = f", {f['line_changes']} lines changed" if f.get("line_changes") is not None else ""
+            top_contrib = ", ".join(
+                f"{c['author']} {c['share_pct']}%" for c in (f.get("contributors") or [])[:2]
+            )
+            contrib_suffix = f" [{top_contrib}]" if top_contrib else ""
+            print(f"  - {f['file']}: {f['touches']} touches{changes_str}{contrib_suffix}")
+    elif report["hotspots"]:
         print("\nTop Churn Hotspots:")
         for h in report["hotspots"][:8]:
             print(f"  - {h['file']}: {h['touches']} touches")

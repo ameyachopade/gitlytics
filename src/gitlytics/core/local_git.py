@@ -14,8 +14,36 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from gitlytics.core.intelligence import build_churn_findings
+
 _COMMIT_MARKER = "---GITLYTICS-COMMIT---"
 _GIT_TIMEOUT_SECONDS = 20
+_MAX_COMMITS_SCANNED = 5000
+_IGNORED_LOCKFILES = frozenset({
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lockb",
+    "bun.lock",
+    "uv.lock",
+    "poetry.lock",
+    "cargo.lock",
+    "composer.lock",
+    "gemfile.lock",
+    "go.sum",
+})
+_IGNORED_PATH_PREFIXES = ("dist/", "build/", "node_modules/", ".next/", "coverage/")
+
+
+def _is_noisy_churn_path(rel_path: str) -> bool:
+    """Filter out lockfiles and generated build artifacts from hotspot ranking."""
+    norm = rel_path.replace("\\", "/").lstrip("./").lower()
+    if not norm:
+        return True
+    basename = norm.rsplit("/", 1)[-1]
+    if basename in _IGNORED_LOCKFILES:
+        return True
+    return any(norm.startswith(prefix) for prefix in _IGNORED_PATH_PREFIXES)
 
 
 def _run_git(repo_dir: Path, args: list[str]) -> str:
@@ -40,6 +68,32 @@ def _run_git(repo_dir: Path, args: list[str]) -> str:
         err = (proc.stderr or proc.stdout or "").strip()
         raise ValueError(err or f"git {' '.join(args)} failed with exit code {proc.returncode}.")
     return proc.stdout
+
+
+def _has_head_commit(repo_dir: Path) -> bool:
+    """Check whether HEAD resolves without treating an unborn branch as an error."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", "--quiet", "HEAD"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("git executable not found on PATH.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("git command timed out while inspecting repository.") from exc
+
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    err = (proc.stderr or proc.stdout or "").strip()
+    raise ValueError(err or f"git rev-parse --verify HEAD failed with exit code {proc.returncode}.")
 
 
 def _compute_bus_factor(author_counts: list[tuple[str, int]], total_commits: int) -> int:
@@ -111,49 +165,92 @@ def analyze_local_repo(
     if not candidate.exists() or not candidate.is_dir():
         raise ValueError(f"Directory does not exist: {candidate}")
 
-    # Confirm the directory is inside a valid Git working tree.
+    # Confirm the directory is inside a valid Git working tree, then re-verify
+    # containment on the resolved Git toplevel so a subdirectory inside a larger
+    # parent repository cannot escape allowed_root.
     toplevel_raw = _run_git(candidate, ["rev-parse", "--show-toplevel"]).strip()
     toplevel = Path(toplevel_raw).resolve()
-    branch = _run_git(toplevel, ["rev-parse", "--abbrev-ref", "HEAD"]).strip() or "HEAD"
+    if allowed_root is not None:
+        if toplevel != root_resolved and not toplevel.is_relative_to(root_resolved):
+            raise ValueError("Resolved Git repository root is outside the allowed local workspace directory.")
+    branch = _run_git(toplevel, ["branch", "--show-current"]).strip() or "HEAD"
+    try:
+        is_shallow = _run_git(toplevel, ["rev-parse", "--is-shallow-repository"]).strip().lower() == "true"
+    except (ValueError, RuntimeError):
+        is_shallow = False
 
-    log_output = _run_git(
-        toplevel,
-        [
-            "log",
-            f"--since={safe_days}.days.ago",
-            "--no-merges",
-            f"--format={_COMMIT_MARKER}%n%H%x09%aN%x09%aI",
-            "--name-only",
-        ],
-    )
+    log_output = ""
+    if _has_head_commit(toplevel):
+        log_output = _run_git(
+            toplevel,
+            [
+                "-c",
+                "core.quotepath=false",
+                "log",
+                f"--since={safe_days}.days.ago",
+                f"--max-count={_MAX_COMMITS_SCANNED}",
+                "--no-merges",
+                f"--format={_COMMIT_MARKER}%n%H%x09%aN%x09%aI%x09%s",
+                "--numstat",
+            ],
+        )
 
     author_counter: Counter[str] = Counter()
-    file_counter: Counter[str] = Counter()
+    history_commits: list[dict[str, Any]] = []
     week_counter: Counter[str] = Counter()
     total_commits = 0
 
     blocks = log_output.split(_COMMIT_MARKER)
     for block in blocks[1:]:
-        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        lines = block.splitlines()
+        while lines and not lines[0].strip():
+            lines.pop(0)
         if not lines:
             continue
-        header_parts = lines[0].split("\t")
-        if len(header_parts) < 3:
+        header_parts = lines[0].split("\t", 3)
+        if len(header_parts) < 4:
             continue
-        _, author_name, iso_date = header_parts[0], header_parts[1].strip() or "Unknown", header_parts[2].strip()
+        sha, author_name, iso_date, subject = header_parts
+        sha = sha.strip()
+        author_name = author_name.strip() or "Unknown"
+        iso_date = iso_date.strip()
+        subject = subject.strip()
         total_commits += 1
         author_counter[author_name] += 1
 
         try:
             dt = datetime.fromisoformat(iso_date.replace("Z", "+00:00"))
-            iso = dt.astimezone(timezone.utc).isocalendar()
+            dt = dt.astimezone(timezone.utc)
+            iso = dt.isocalendar()
             week_counter[f"{iso.year}-W{iso.week:02d}"] += 1
         except ValueError:
             pass
 
-        for rel_file in lines[1:]:
-            if rel_file:
-                file_counter[rel_file] += 1
+        commit: dict[str, Any] = {
+            "sha": sha,
+            "short_sha": sha[:7],
+            "author": author_name,
+            "date": iso_date,
+            "subject": subject,
+        }
+        parsed_files: list[dict[str, Any]] = []
+        for raw_line in lines[1:]:
+            if not raw_line.strip():
+                continue
+            parts = raw_line.split("\t", 2)
+            if len(parts) == 3:
+                added_raw, deleted_raw, rel_file = parts
+                if _is_noisy_churn_path(rel_file):
+                    continue
+                if added_raw.isdigit() and deleted_raw.isdigit():
+                    line_changes: int | None = int(added_raw) + int(deleted_raw)
+                else:
+                    line_changes = None
+                parsed_files.append({"path": rel_file, "changes": line_changes})
+            elif not _is_noisy_churn_path(raw_line):
+                parsed_files.append({"path": raw_line, "changes": None})
+        commit["files"] = parsed_files
+        history_commits.append(commit)
 
     ranked_authors = author_counter.most_common()
     active_authors = len(ranked_authors)
@@ -168,10 +265,16 @@ def analyze_local_repo(
         }
         for name, count in ranked_authors[:10]
     ]
+    ranked_findings = build_churn_findings(
+        history_commits,
+        days=safe_days,
+        max_findings=max(5, safe_max_hotspots),
+    )
     hotspots = [
-        {"file": file_path, "touches": touches}
-        for file_path, touches in file_counter.most_common(safe_max_hotspots)
+        {"file": finding["file"], "touches": finding["touches"]}
+        for finding in ranked_findings[:safe_max_hotspots]
     ]
+    findings = ranked_findings[:5]
     weekly_commits = [
         {"week": wk, "commits": cnt}
         for wk, cnt in sorted(week_counter.items())
@@ -189,7 +292,9 @@ def analyze_local_repo(
         "commits_per_week": commits_per_week,
         "top_authors": top_authors,
         "hotspots": hotspots,
+        "findings": findings,
         "weekly_commits": weekly_commits,
+        "is_shallow": is_shallow,
         "agent_prompt": _build_agent_prompt(
             repo_name=repo_name,
             days=safe_days,

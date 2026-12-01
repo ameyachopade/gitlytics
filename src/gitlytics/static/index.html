@@ -48,37 +48,91 @@
     <script type="application/ld+json">
     {
       "@context": "https://schema.org",
-      "@type": "WebApplication",
-      "name": "Gitlytics",
-      "url": "https://dashboard.gitlytics.dev",
-      "applicationCategory": "DeveloperApplication",
-      "operatingSystem": "All",
-      "description": "Visualize GitHub views, clones, referrers, and stars beyond 14 days. Build live SVG badges and developer cards for your README. Interactive charts, open source.",
-      "softwareVersion": "0.9.1",
-      "sameAs": [
-        "https://github.com/ameyachopade/gitlytics",
-        "https://pypi.org/project/gitlytics/"
-      ],
-      "featureList": [
-        "Historical traffic tracking beyond GitHub's default 14-day history window",
-        "Multi-repository OAuth workspace",
-        "Interactive traffic comparison charts",
-        "Raw data CSV exports",
-        "Offline CSV upload history back-porting",
-        "Dynamic Markdown SVG badges and profile widgets",
-        "Deduplicated historical visitor referrers",
-        "CLI-driven synchronization workflow"
+      "@graph": [
+        {
+          "@type": "WebApplication",
+          "name": "Gitlytics",
+          "url": "https://dashboard.gitlytics.dev/",
+          "applicationCategory": "DeveloperApplication",
+          "operatingSystem": "All",
+          "description": "Git Intelligence for Teams & AI Agents. Persistent repository telemetry beyond GitHub's 14-day limit, deterministic AI codebase health diagnostics with coding-agent prompts, 4-mode MCP Apps, and live SVG/PNG cards.",
+          "softwareVersion": "0.10.0",
+          "dateModified": "2026-12-01",
+          "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "USD"
+          },
+          "publisher": {
+            "@type": "Organization",
+            "name": "Gitlytics",
+            "url": "https://gitlytics.dev",
+            "logo": "https://dashboard.gitlytics.dev/gitlytics-logo.png"
+          },
+          "sameAs": [
+            "https://gitlytics.dev",
+            "https://docs.gitlytics.dev",
+            "https://widgets.gitlytics.dev",
+            "https://github.com/ameyachopade/gitlytics",
+            "https://pypi.org/project/gitlytics/"
+          ],
+          "featureList": [
+            "Indefinite GitHub views, clones, referrers, paths, and star velocity archiving past GitHub's 14-day retention cutoff",
+            "Multi-provider sign-in with GitHub OAuth, Google OAuth, and Argon2id Email + Password accounts",
+            "Deterministic AI codebase health scorecards with evidence-backed findings and 1-click coding-agent fix prompts",
+            "Streamable HTTP MCP server (OAuth 2.1 + scoped API keys) and 4-mode interactive MCP Apps for Cursor, Claude Code, and Antigravity",
+            "Offline pure-Git churn analyzer (gitlytics analyze) and local CSV traffic vault with 8 local stdio MCP tools",
+            "50 SVG/PNG developer profile cards, 50 audited themes, 20 visual variants including Matte Clay, and 200 verified tech logos"
+          ]
+        },
+        {
+          "@type": "FAQPage",
+          "mainEntity": [
+            {
+              "@type": "Question",
+              "name": "How does Gitlytics preserve GitHub repository traffic beyond 14 days?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "GitHub's native Traffic API drops views, unique visitors, clones, referrers, and top paths after 14 days. Gitlytics archives daily snapshots automatically in your hosted cloud workspace or locally into deduplicated monthly CSV files via the open-source CLI and GitHub Action."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Does Gitlytics work with coding agents like Cursor, Claude Code, and Antigravity?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Yes. Gitlytics provides a stateless Streamable HTTP MCP server at https://api.gitlytics.dev/mcp (12 tools with OAuth 2.1 or scoped glt_live_ API keys) plus 4-mode interactive MCP Apps (inline, side pane, fullscreen, picture-in-picture) and a privacy-first local stdio MCP server with 8 offline tools."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Can I create a Gitlytics account with Google or Email before connecting GitHub?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Yes. You can sign in with GitHub OAuth, Google OAuth, or Email + Password (protected by Argon2id). During onboarding or in Settings, connect GitHub in one click to sync workspace repositories, or join the GitLab and Bitbucket waitlists."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "How does Gitlytics AI Codebase Health avoid generic LLM hallucinations?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Health scores (0-100) and engineering findings are computed deterministically from real GitHub commit churn, pull request cycle time, review coverage, bus factor, and CI pass rates, with direct commit/PR/workflow evidence links. AI recommendations are strictly grounded to verified finding IDs and emit copyable coding-agent prompts."
+              }
+            }
+          ]
+        }
       ]
     }
     </script>
-    <script type="module" crossorigin src="/assets/index-ClPklZAm.js"></script>
+    <script type="module" crossorigin src="/assets/index-8NkTRzCQ.js"></script>
     <link rel="modulepreload" crossorigin href="/assets/rolldown-runtime-XKyaHtl9.js">
     <link rel="modulepreload" crossorigin href="/assets/vendor-react-B6nnNKyz.js">
     <link rel="modulepreload" crossorigin href="/assets/vendor-query-ByxiXNHi.js">
     <link rel="modulepreload" crossorigin href="/assets/vendor-router-ORVwdicZ.js">
     <link rel="modulepreload" crossorigin href="/assets/vendor-ui-C9IATfL8.js">
-    <link rel="modulepreload" crossorigin href="/assets/vendor-icons-gGN0GJwd.js">
-    <link rel="stylesheet" crossorigin href="/assets/index-BCPrkBaC.css">
+    <link rel="modulepreload" crossorigin href="/assets/vendor-icons-BSalXw1s.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-Cf_f-9EH.css">
   </head>
   <body>
     <div id="root">
@@ -86,14 +140,14 @@
            React's createRoot clears this on first render, so it is never
            visible to users with scripting enabled. -->
       <section aria-label="Gitlytics dashboard overview">
-        <h1>Gitlytics Dashboard - Live GitHub Traffic, Views &amp; Clones</h1>
-        <p>Gitlytics archives GitHub repository traffic beyond the native 14-day window. Use the hosted workspace to track views, unique visitors, clones, referrers and star growth, then export reports as PNG or PDF.</p>
-        <p>The Embed Studio generates live SVG badges, technology logos and developer profile cards for GitHub READMEs. Configure a badge once and copy its Markdown or HTML embed.</p>
+        <h1>Gitlytics - Git Intelligence for Teams &amp; AI Agents</h1>
+        <p>Gitlytics archives GitHub repository traffic (views, unique visitors, clones, referrers, popular paths, and cumulative star history) indefinitely beyond GitHub's native 14-day limit. Sign in with GitHub OAuth, Google OAuth, or Argon2id Email + Password, then connect your repositories to run deterministic AI codebase health scorecards with 1-click coding-agent prompts.</p>
+        <p>Connect Cursor, Claude Code, Windsurf, or Antigravity via the Streamable HTTP MCP server at <code>https://api.gitlytics.dev/mcp</code> (12 tools + 4-mode interactive MCP Apps) or run the offline pure-Git analyzer and local CSV vault with <code>pip install gitlytics &amp;&amp; gitlytics analyze .</code>.</p>
         <ul>
-          <li>Connect a GitHub account with OAuth to monitor repositories automatically.</li>
-          <li>Generate static badges with custom label, message, colour and logo.</li>
-          <li>Explore 33 themes and 181 technology logos for README widgets.</li>
-          <li>Read the full AI context at <a href="https://dashboard.gitlytics.dev/llms.txt">llms.txt</a>.</li>
+          <li>Sign in with GitHub, Google, or Argon2id Email + Password and connect GitHub repositories (GitLab &amp; Bitbucket coming soon).</li>
+          <li>Run deterministic AI Health diagnostics covering PR cycle time, bus factor, file churn hotspots, and CI reliability.</li>
+          <li>Build live SVG and 2x PNG README widgets across 50 profile cards, 50 themes, 20 variants, and 200 verified technology logos at <a href="https://widgets.gitlytics.dev/">widgets.gitlytics.dev</a>.</li>
+          <li>Read the AI-ready platform context at <a href="https://dashboard.gitlytics.dev/llms.txt">llms.txt</a> and <a href="https://docs.gitlytics.dev/docs">docs.gitlytics.dev</a>.</li>
         </ul>
       </section>
     </div>
