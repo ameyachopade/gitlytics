@@ -31,3 +31,6 @@ Thumbs.db
 graphify-out
 .codegraph
 .ruff_cache
+
+# Local AI coding agent instructions
+AGENTS.md

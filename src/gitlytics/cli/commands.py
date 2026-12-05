@@ -53,10 +53,26 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
+def _resolve_repo_arg(repo_name: str | None, use_current: bool) -> str | None:
+    """Resolve explicit --repo-name or infer 'owner/repo' from .git/config when --current is set."""
+    if repo_name:
+        return repo_name
+    if not use_current:
+        return None
+    from gitlytics.core.git_config import detect_repo_from_git_config
+
+    detected = detect_repo_from_git_config()
+    if not detected:
+        _err("❌ Error: --current specified, but no GitHub remote was found in .git/config.")
+        sys.exit(2)
+    return detected
+
+
 def _cmd_fetch(args, token: str) -> None:
     """Execute the `gitlytics fetch` subcommand."""
+    raw_repo = _resolve_repo_arg(args.repo_name, getattr(args, "current", False))
     try:
-        repos = parse_repo_names(args.repo_name)
+        repos = parse_repo_names(raw_repo)
     except argparse.ArgumentTypeError as exc:
         _err(f"❌ Error: {exc}")
         sys.exit(2)
@@ -79,7 +95,7 @@ def _cmd_fetch(args, token: str) -> None:
         sys.exit(2)
 
     # An explicit repo list returning no rows signals a bad token, scope, or repo name.
-    if args.repo_name and _result_is_empty(result):
+    if raw_repo and _result_is_empty(result):
         _err("❌ Error: no traffic data returned for the requested repository list.")
         sys.exit(1)
 
@@ -104,8 +120,9 @@ def _cmd_fetch(args, token: str) -> None:
 
 def _cmd_sync(args, token: str) -> None:
     """Execute the `gitlytics sync` subcommand."""
+    raw_repo = _resolve_repo_arg(args.repo_name, getattr(args, "current", False))
     try:
-        repos = parse_repo_names(args.repo_name)
+        repos = parse_repo_names(raw_repo)
     except argparse.ArgumentTypeError as exc:
         _err(f"❌ Error: {exc}")
         sys.exit(2)
@@ -180,7 +197,16 @@ def _cmd_dashboard(args, token: str | None) -> None:
 
 def _cmd_stars(args, token: str | None) -> None:
     """Execute the `gitlytics stars` subcommand."""
-    owner, _, repo = args.repo.partition("/")
+    target_repo = args.repo
+    if not target_repo:
+        from gitlytics.core.git_config import detect_repo_from_git_config
+
+        target_repo = detect_repo_from_git_config()
+    if not target_repo:
+        _err("❌ Error: repo must be in 'owner/repo' form (or run inside a GitHub checkout).")
+        sys.exit(2)
+
+    owner, _, repo = target_repo.partition("/")
     if not owner or not repo:
         _err("❌ Error: repo must be in 'owner/repo' form.")
         sys.exit(2)
@@ -249,6 +275,84 @@ def _cmd_analyze(args) -> None:
     print(f"\nAgent Prompt:\n{report['agent_prompt']}\n")
 
 
+def _cmd_doctor(args, token: str | None) -> None:
+    """Execute the `gitlytics doctor` environment and vault diagnostics."""
+    import json
+
+    from gitlytics.core.diagnostics import run_doctor
+
+    result = run_doctor(token=token, data_dir=args.data_dir)
+    if getattr(args, "as_json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"\nGitlytics Doctor v{result['version']} [{result['status'].upper()}]")
+        print(f"  Git remote:  {result['detected_repo'] or 'not detected'}")
+        tok = result["token"]
+        if tok["configured"]:
+            rest = tok.get("rest") or {}
+            gql = tok.get("graphql") or {}
+            scopes_str = ", ".join(tok.get("scopes") or []) or "none/fine-grained"
+            print(f"  Token:       {tok['status']} (scopes: {scopes_str})")
+            if rest:
+                print(
+                    f"  REST limit:  {rest.get('remaining', '?')}/{rest.get('limit', '?')} remaining"
+                )
+            if gql:
+                print(
+                    f"  GraphQL:     {gql.get('remaining', '?')}/{gql.get('limit', '?')} remaining"
+                )
+        else:
+            print("  Token:       not configured")
+        vault = result["vault"]
+        print(
+            f"  CSV Vault:   {vault['data_dir']} "
+            f"({vault['file_count']} file(s), {vault['repository_count']} repo(s), {vault['total_rows']} rows)"
+        )
+        if vault["earliest_date"] and vault["latest_date"]:
+            print(f"  Span:        {vault['earliest_date']} .. {vault['latest_date']}")
+        if result["warnings"]:
+            print("\nWarnings:")
+            for w in result["warnings"]:
+                print(f"  - {w}")
+        if result["errors"]:
+            print("\nErrors:")
+            for e in result["errors"]:
+                print(f"  - {e}")
+        print("")
+
+    if result["errors"]:
+        sys.exit(1)
+
+
+def _cmd_report(args) -> None:
+    """Execute the `gitlytics report` maintainer digest command."""
+    import json
+
+    from gitlytics.core.diagnostics import (
+        build_maintainer_report,
+        render_markdown_report,
+    )
+
+    target_repo = args.repo
+    if target_repo:
+        try:
+            parsed = parse_repo_names(target_repo)
+            target_repo = parsed[0] if parsed else None
+        except argparse.ArgumentTypeError as exc:
+            _err(f"❌ Error: {exc}")
+            sys.exit(2)
+
+    report = build_maintainer_report(
+        data_dir=args.data_dir,
+        repo=target_repo,
+        days=max(1, int(args.days)),
+    )
+    if args.output_format == "json":
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_markdown_report(report))
+
+
 def main(argv=None) -> None:
     """Parse CLI arguments and dispatch to the matching subcommand."""
     parser = build_parser()
@@ -282,6 +386,10 @@ def main(argv=None) -> None:
         _cmd_dashboard(args, explicit_token)
     elif args.command == "stars":
         _cmd_stars(args, token)
+    elif args.command == "doctor":
+        _cmd_doctor(args, token)
+    elif args.command == "report":
+        _cmd_report(args)
     elif args.command == "analyze":
         _cmd_analyze(args)
     elif args.command == "mcp":

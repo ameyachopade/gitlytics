@@ -74,6 +74,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo-name", help="Specific repository or comma-separated list."
     )
     fetch_parser.add_argument(
+        "--current",
+        action="store_true",
+        default=False,
+        help="Auto-detect owner/repo from the current directory's .git/config.",
+    )
+    fetch_parser.add_argument(
         "--print-table", action="store_true", help="Print the ASCII traffic table."
     )
     fetch_parser.add_argument(
@@ -100,6 +106,12 @@ def build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument("-t", "--token", help="GitHub Personal Access Token.")
     sync_parser.add_argument(
         "--repo-name", help="Specific repository or comma-separated list."
+    )
+    sync_parser.add_argument(
+        "--current",
+        action="store_true",
+        default=False,
+        help="Auto-detect owner/repo from the current directory's .git/config.",
     )
     sync_parser.add_argument(
         "--data-dir", default="./data", help="Directory to store CSVs."
@@ -165,12 +177,63 @@ def build_parser() -> argparse.ArgumentParser:
     # Stars subcommand for sampled cumulative star history.
     stars_parser = subparsers.add_parser(
         "stars",
-        help="Fetch sampled star history for a repo (Rarely used/Deprecated by GitHub API).",
+        help="Fetch sampled star history for a repo (auto-detects .git/config if omitted).",
     )
     stars_parser.add_argument(
-        "repo", help="Repository in 'owner/repo' form (e.g. ameyachopade/gitlytics)."
+        "repo",
+        nargs="?",
+        default=None,
+        help="Repository in 'owner/repo' form (optional inside a GitHub checkout).",
     )
     stars_parser.add_argument("-t", "--token", help="GitHub Personal Access Token.")
+
+    # Doctor subcommand for token, scope, rate-limit, and CSV archive diagnostics.
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Diagnose GitHub token scopes, rate-limit headroom, and CSV vault retention health.",
+    )
+    doctor_parser.add_argument("-t", "--token", help="GitHub Personal Access Token.")
+    doctor_parser.add_argument(
+        "--data-dir",
+        default="./data",
+        help="Directory containing local traffic_*.csv archives (default ./data).",
+    )
+    doctor_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+
+    # Report subcommand for CI step summaries and agent-ready maintainer digests.
+    report_parser = subparsers.add_parser(
+        "report",
+        help="Generate a Markdown or JSON maintainer digest from local CSV traffic archives.",
+    )
+    report_parser.add_argument(
+        "repo",
+        nargs="?",
+        default=None,
+        help="Optional 'owner/repo' filter (auto-detects .git/config if archived, else all repos).",
+    )
+    report_parser.add_argument(
+        "--data-dir",
+        default="./data",
+        help="Directory containing local traffic_*.csv archives (default ./data).",
+    )
+    report_parser.add_argument(
+        "--days",
+        type=int,
+        default=14,
+        help="Rolling lookback window in days (default 14).",
+    )
+    report_parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=["md", "json"],
+        default="md",
+        help="Output format: 'md' (Markdown) or 'json' (default md).",
+    )
 
     # Local pure-Git offline analyzer (zero API tokens or network calls required).
     analyze_parser = subparsers.add_parser(
