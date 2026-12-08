@@ -456,14 +456,88 @@ def post_local_analyze(
     request: Request,
     path: str = Body(".", embed=True),
     days: int = Body(90, embed=True),
+    bucket: str = Body("source_code", embed=True),
+    profile: str | None = Body(None, embed=True),
 ):
     """Run offline pure-Git analysis scoped strictly within the current workspace directory."""
-    from gitlytics.core.local_git import analyze_local_repo
+    from gitlytics.intelligence.local_git import analyze_local_repo
 
     _require_browser_same_origin(request)
     allowed_root = Path(os.environ.get("GITLYTICS_ANALYZE_ROOT") or os.getcwd()).resolve()
+    profile_override = None if (not profile or profile == "auto") else profile
     try:
-        return analyze_local_repo(path or ".", days=days, allowed_root=allowed_root)
+        return analyze_local_repo(
+            path or ".",
+            days=days,
+            allowed_root=allowed_root,
+            bucket_filter=bucket or "source_code",
+            profile_override=profile_override,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.post("/api/local/risk-check")
+def post_local_risk_check(
+    request: Request,
+    path: str = Body(".", embed=True),
+    files: list[str] | None = Body(None, embed=True),
+    staged: bool = Body(False, embed=True),
+    days: int = Body(90, embed=True),
+    bucket: str = Body("source_code", embed=True),
+    profile: str | None = Body(None, embed=True),
+):
+    """Evaluate pre-edit behavioral risk for target or staged files inside allowed_root."""
+    from gitlytics.intelligence.local_git import analyze_local_repo, get_staged_files
+    from gitlytics.intelligence.risk_gate import evaluate_change_risk, load_local_repo_rules
+    from gitlytics.intelligence.scoring import calibrate_confidence
+
+    _require_browser_same_origin(request)
+    allowed_root = Path(os.environ.get("GITLYTICS_ANALYZE_ROOT") or os.getcwd()).resolve()
+    profile_override = None if (not profile or profile == "auto") else profile
+    try:
+        report = analyze_local_repo(
+            path or ".",
+            days=days,
+            allowed_root=allowed_root,
+            bucket_filter=bucket or "source_code",
+            profile_override=profile_override,
+            include_diff_maintainability=False,
+        )
+        target_files = [str(f) for f in (files or []) if str(f).strip()]
+        if staged:
+            for staged_path in get_staged_files(report["path"], allowed_root=allowed_root):
+                if staged_path not in target_files:
+                    target_files.append(staged_path)
+        rules = load_local_repo_rules(Path(report["path"]))
+        coverage = report.get("coverage") or {}
+        findings_list = report.get("engineering_findings") or []
+        confidence = (
+            float(findings_list[0]["confidence"])
+            if findings_list and findings_list[0].get("confidence") is not None
+            else calibrate_confidence(
+                sampled_items=int(coverage.get("sampled_items") or report.get("total_commits") or 0),
+                enriched_ratio=float(coverage.get("enriched_ratio", 1.0)),
+                truncated=bool(coverage.get("truncated", False)),
+            )
+        )
+        result = evaluate_change_risk(
+            target_files,
+            hotspots=report.get("hotspots") or [],
+            coupling_pairs=report.get("temporal_coupling") or [],
+            ownership=report.get("ownership") or {},
+            repo_rules=rules,
+            confidence=confidence,
+            coverage=coverage,
+        )
+        return {
+            "repo_name": report["repo_name"],
+            "branch": report["branch"],
+            "profile_mode": report["profile_mode"],
+            **result.to_dict(),
+        }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:

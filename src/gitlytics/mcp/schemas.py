@@ -1,0 +1,532 @@
+# Copyright (c) 2026 Ameya Sanjay Chopade
+# SPDX-License-Identifier: LicenseRef-Apache-2.0-with-Commons-Clause
+"""Tool, resource, and prompt schemas for the local stdio MCP server."""
+
+from __future__ import annotations
+
+from typing import Any
+
+MAX_LOCAL_WIDGET_BATCH_SIZE = 30
+
+VALID_WIDGET_KINDS = frozenset(
+    {
+        "card",
+        "tech_badge",
+        "static_badge",
+        "live_badge",
+        "pypi_badge",
+        "npm_badge",
+        "skills_badge",
+        "logo",
+        "chart",
+        "star_history",
+    }
+)
+VALID_GRANULARITIES = ("daily", "weekly", "summary")
+VALID_OUTPUT_FORMATS = frozenset({"all", "markdown", "html", "picture", "url"})
+VALID_BATCH_LAYOUTS = frozenset({"none", "inline_markdown", "centered_html"})
+VALID_BATCH_ERROR_MODES = frozenset({"partial", "fail_fast"})
+VALID_BUCKET_FILTERS = ("source_code", "tests", "docs", "config_manifest", "all")
+VALID_PROFILE_MODES = ("auto", "solo_oss", "team")
+VALID_RESPONSE_FORMATS = ("concise", "detailed")
+
+LOCAL_BATCH_DEFAULT_KEYS = frozenset(
+    {
+        "username",
+        "owner",
+        "repo",
+        "theme",
+        "dark_theme",
+        "light_theme",
+        "variant",
+        "shape",
+        "style",
+        "color",
+        "label_color",
+        "value_color",
+        "hide_border",
+    }
+)
+LOCAL_EMBED_PARAM_KEYS = frozenset(
+    {
+        "kind",
+        "username",
+        "card_type",
+        "owner",
+        "repo",
+        "metric",
+        "package_name",
+        "skills_path",
+        "slug",
+        "label",
+        "message",
+        "value",
+        "theme",
+        "dark_theme",
+        "light_theme",
+        "variant",
+        "shape",
+        "style",
+        "color",
+        "label_color",
+        "value_color",
+        "hide_border",
+        "alt_text",
+        "href",
+        "format",
+    }
+)
+
+_LOCAL_WIDGET_KINDS_ENUM = sorted(VALID_WIDGET_KINDS)
+
+_META_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "source": {"type": "string"},
+        "window_days": {"type": "integer"},
+        "response_format": {"type": "string"},
+        "truncated": {"type": "boolean"},
+    },
+    "additionalProperties": True,
+}
+
+_LOCAL_WIDGET_EMBED_PROPERTIES: dict[str, Any] = {
+    "kind": {"type": "string", "enum": _LOCAL_WIDGET_KINDS_ENUM},
+    "username": {"type": "string"},
+    "card_type": {"type": "string"},
+    "owner": {"type": "string"},
+    "repo": {"type": "string"},
+    "metric": {"type": "string", "enum": ["views", "clones", "stars"]},
+    "package_name": {"type": "string"},
+    "skills_path": {"type": "string"},
+    "slug": {"type": "string"},
+    "label": {"type": "string"},
+    "message": {"type": "string"},
+    "value": {"type": "string"},
+    "theme": {"type": "string"},
+    "dark_theme": {"type": "string"},
+    "light_theme": {"type": "string"},
+    "variant": {"type": "string"},
+    "shape": {"type": "string"},
+    "style": {"type": "string", "enum": ["icon", "icon_label", "icon_label_value"]},
+    "color": {"type": "string"},
+    "label_color": {"type": "string"},
+    "value_color": {"type": "string"},
+    "hide_border": {"type": "boolean"},
+    "alt_text": {"type": "string"},
+    "href": {"type": "string"},
+    "format": {"type": "string", "enum": ["all", "markdown", "html", "picture", "url"]},
+}
+
+LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "local_vault_summary",
+        "title": "Summarize Local CSV Traffic Vault",
+        "description": (
+            "Return a compact per-repository overview, date coverage, and file inventory "
+            "for all traffic_*.csv archives inside data_dir (100% offline, zero raw row dump)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "days": {"type": "integer", "minimum": 1, "maximum": 3650, "default": 90},
+            },
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "data_dir": {"type": "string"},
+                "files_read": {"type": "integer"},
+                "files_skipped": {"type": "integer"},
+                "row_count": {"type": "integer"},
+                "granularity": {"type": "string"},
+                "repositories": {"type": "array", "items": {"type": "string"}},
+                "summary": {"type": "object", "additionalProperties": True},
+                "by_repo": {"type": "array", "items": {"type": "object"}},
+                "files": {"type": "array", "items": {"type": "object"}},
+                "meta": _META_OUTPUT_SCHEMA,
+            },
+            "additionalProperties": True,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "local_query_csv_vault",
+        "title": "Query Local CSV Traffic Vault",
+        "description": (
+            "Read historical GitHub traffic metrics from local traffic_*.csv archive files "
+            "inside data_dir. Works 100% offline with no GitHub token. Use granularity='weekly' "
+            "or 'summary' for long windows."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_name": {"type": "string", "description": "Optional 'owner/repo' filter."},
+                "days": {"type": "integer", "minimum": 1, "maximum": 3650, "default": 90},
+                "granularity": {
+                    "type": "string",
+                    "enum": ["daily", "weekly", "summary"],
+                    "default": "daily",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "data_dir": {"type": "string"},
+                "files_read": {"type": "integer"},
+                "files_skipped": {"type": "integer"},
+                "row_count": {"type": "integer"},
+                "granularity": {"type": "string"},
+                "repositories": {"type": "array", "items": {"type": "string"}},
+                "summary": {"type": "object", "additionalProperties": True},
+                "by_repo": {"type": "array", "items": {"type": "object"}},
+                "rows": {"type": "array", "items": {"type": "object"}},
+                "weekly": {"type": "array", "items": {"type": "object"}},
+                "meta": _META_OUTPUT_SCHEMA,
+            },
+            "additionalProperties": True,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "local_fetch_traffic",
+        "title": "Fetch Live 14-Day Traffic via Local SDK",
+        "description": (
+            "Fetch live 14-day GitHub traffic using GITLYTICS_TOKEN or GITHUB_TOKEN "
+            "from the local environment."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_name": {"type": "string", "description": "Optional 'owner/repo' target."},
+                "metrics": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional subset of metric names.",
+                },
+                "include_private": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "repositories": {"type": "array", "items": {"type": "object"}},
+                "meta": _META_OUTPUT_SCHEMA,
+            },
+            "additionalProperties": True,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    {
+        "name": "local_sync_archive",
+        "title": "Sync Traffic Snapshot into Local CSV Vault",
+        "description": (
+            "Snapshot live 14-day GitHub traffic and merge into local traffic_*.csv archives "
+            "using GITLYTICS_TOKEN or GITHUB_TOKEN from the local environment."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_name": {"type": "string"},
+                "output_mode": {"type": "string", "enum": ["monthly", "yearly"], "default": "monthly"},
+                "public_only": {"type": "boolean", "default": True},
+            },
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "synced_rows": {"type": "integer"},
+                "data_dir": {"type": "string"},
+                "meta": _META_OUTPUT_SCHEMA,
+            },
+            "required": ["synced_rows", "data_dir"],
+            "additionalProperties": True,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    {
+        "name": "local_star_history",
+        "title": "Fetch Star History via Local SDK",
+        "description": "Fetch cumulative star trajectory and next milestone projection for a GitHub repository.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "owner": {"type": "string"},
+                "repo": {"type": "string"},
+            },
+            "required": ["owner", "repo"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "repo": {"type": "string"},
+                "current_stars": {"type": "integer"},
+                "next_milestone": {"type": "integer"},
+                "stars_to_next_milestone": {"type": "integer"},
+                "point_count": {"type": "integer"},
+                "points": {"type": "array", "items": {"type": "object"}},
+                "meta": _META_OUTPUT_SCHEMA,
+            },
+            "required": ["repo", "current_stars", "next_milestone"],
+            "additionalProperties": True,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    {
+        "name": "local_build_widget_embed",
+        "title": "Build Gitlytics Widget Embed URL",
+        "description": (
+            "Validate and build hosted Gitlytics SVG card, badge, logo, or chart embeds "
+            "(supports dual light/dark <picture> and clickable href). For 2+ badges, prefer local_build_widget_batch."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": _LOCAL_WIDGET_EMBED_PROPERTIES,
+            "required": ["kind"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string"},
+                "url": {"type": "string"},
+                "markdown": {"type": "string"},
+                "html": {"type": "string"},
+                "dual_theme_picture_html": {"type": ["string", "null"]},
+                "href": {"type": "string"},
+            },
+            "required": ["kind", "url"],
+            "additionalProperties": True,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "analyze_local_repo",
+        "title": "Analyze Local Git Repository Offline",
+        "description": (
+            "Run pure-Git local analysis (commit velocity, contributor share, bus factor, "
+            "high-churn file hotspots, per-file contributors, recent commit evidence, temporal "
+            "coupling, 14-day rework, pre-edit risk gate via files[], and a coding-agent fix "
+            "prompt) with zero network or API calls."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "default": ".",
+                    "description": "Local Git repository path (default current directory).",
+                },
+                "days": {"type": "integer", "minimum": 1, "maximum": 3650, "default": 90},
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional target files to evaluate in pre-edit behavioral risk gate mode.",
+                },
+                "staged": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, include currently staged Git files in risk gate mode.",
+                },
+                "bucket_filter": {
+                    "type": "string",
+                    "enum": list(VALID_BUCKET_FILTERS),
+                    "default": "source_code",
+                    "description": "File bucket filter for hotspots and temporal coupling.",
+                },
+                "profile_mode": {
+                    "type": "string",
+                    "enum": list(VALID_PROFILE_MODES),
+                    "default": "auto",
+                    "description": "Scoring profile override ('auto', 'solo_oss', or 'team').",
+                },
+                "response_format": {
+                    "type": "string",
+                    "enum": list(VALID_RESPONSE_FORMATS),
+                    "default": "concise",
+                    "description": "Response detail level ('concise' or 'detailed').",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_name": {"type": "string"},
+                "branch": {"type": "string"},
+                "profile_mode": {"type": "string"},
+                "risk_level": {"type": "string", "enum": ["low", "medium", "high"]},
+                "target_files": {"type": "array", "items": {"type": "string"}},
+                "file_profiles": {"type": "array", "items": {"type": "object"}},
+                "missing_cochange_files": {"type": "array", "items": {"type": "object"}},
+                "matched_rules": {"type": "array", "items": {"type": "object"}},
+                "suggested_reviewers": {"type": "array", "items": {"type": "object"}},
+                "guardrail_checks": {"type": "array", "items": {"type": "string"}},
+                "health_score_breakdown": {"type": "object", "additionalProperties": True},
+                "hotspots": {"type": "array", "items": {"type": "object"}},
+                "findings": {"type": "array", "items": {"type": "object"}},
+                "temporal_coupling": {"type": "array", "items": {"type": "object"}},
+                "recommendations": {"type": "array", "items": {"type": "object"}},
+                "meta": _META_OUTPUT_SCHEMA,
+            },
+            "additionalProperties": True,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "local_build_widget_batch",
+        "title": "Build Batch of Gitlytics Widget Embeds",
+        "description": (
+            "Validate and generate up to 30 Gitlytics badges, cards, logos, or charts in 1 call "
+            "with shared defaults, layout assembly, and partial error recovery."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "defaults": {"type": "object", "additionalProperties": True},
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_LOCAL_WIDGET_BATCH_SIZE,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "kind": {"type": "string", "enum": _LOCAL_WIDGET_KINDS_ENUM},
+                        },
+                        "required": ["kind"],
+                        "additionalProperties": True,
+                    },
+                },
+                "format": {"type": "string", "enum": ["all", "markdown", "html", "picture", "url"], "default": "markdown"},
+                "layout": {"type": "string", "enum": ["none", "inline_markdown", "centered_html"], "default": "none"},
+                "on_error": {"type": "string", "enum": ["partial", "fail_fast"], "default": "partial"},
+                "include_items": {"type": "boolean", "default": True},
+            },
+            "required": ["items"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "requested": {"type": "integer"},
+                "succeeded": {"type": "integer"},
+                "failed": {"type": "integer"},
+                "format": {"type": "string"},
+                "layout": {"type": "string"},
+                "errors": {"type": "array", "items": {"type": "object"}},
+                "items": {"type": "array", "items": {"type": "object"}},
+                "combined_snippet": {"type": "string"},
+            },
+            "required": ["requested", "succeeded", "failed", "errors"],
+            "additionalProperties": True,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+]
+
+LOCAL_TOOL_BY_NAME: dict[str, dict[str, Any]] = {t["name"]: t for t in LOCAL_TOOL_DEFINITIONS}
+LOCAL_TOOL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
+    t["name"]: frozenset(t["inputSchema"].get("properties", {}).keys()) for t in LOCAL_TOOL_DEFINITIONS
+}
+
+LOCAL_RESOURCE_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "uri": "gitlytics://local/vault-summary",
+        "name": "Local CSV Vault Summary",
+        "description": "Offline summary of tracked repositories, date coverage, and 90-day traffic totals in data_dir.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "gitlytics://local/files",
+        "name": "Local CSV Archive Files",
+        "description": "List of traffic_*.csv archive files inside data_dir with byte sizes.",
+        "mimeType": "application/json",
+    },
+]
+
+LOCAL_PROMPT_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "audit_local_vault",
+        "title": "Audit Local CSV Traffic Vault",
+        "description": "Inspect archived local CSV traffic trends, repo rankings, and coverage gaps without network access.",
+        "arguments": [
+            {"name": "days", "description": "Lookback window in days (default 90).", "required": False},
+        ],
+    },
+    {
+        "name": "create_badge_row",
+        "title": "Create README Badge Row",
+        "description": "Generate a cohesive row of Gitlytics badges in a single local_build_widget_batch call.",
+        "arguments": [
+            {"name": "owner", "description": "GitHub repository owner.", "required": True},
+            {"name": "repo", "description": "GitHub repository name.", "required": True},
+            {"name": "theme", "description": "Gitlytics theme ID (default 'gitlytics-dark').", "required": False},
+        ],
+    },
+]
+
+__all__ = [
+    "LOCAL_BATCH_DEFAULT_KEYS",
+    "LOCAL_EMBED_PARAM_KEYS",
+    "LOCAL_PROMPT_DEFINITIONS",
+    "LOCAL_RESOURCE_DEFINITIONS",
+    "LOCAL_TOOL_ALLOWED_ARGS",
+    "LOCAL_TOOL_BY_NAME",
+    "LOCAL_TOOL_DEFINITIONS",
+    "MAX_LOCAL_WIDGET_BATCH_SIZE",
+    "VALID_BATCH_ERROR_MODES",
+    "VALID_BATCH_LAYOUTS",
+    "VALID_BUCKET_FILTERS",
+    "VALID_GRANULARITIES",
+    "VALID_OUTPUT_FORMATS",
+    "VALID_PROFILE_MODES",
+    "VALID_RESPONSE_FORMATS",
+    "VALID_WIDGET_KINDS",
+]

@@ -253,6 +253,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Lookback window in days (default 90).",
     )
     analyze_parser.add_argument(
+        "--files",
+        nargs="+",
+        default=None,
+        help="Evaluate specific target file paths with the pre-edit behavioral risk gate.",
+    )
+    analyze_parser.add_argument(
+        "--staged",
+        action="store_true",
+        default=False,
+        help="Evaluate currently staged Git files with the pre-edit behavioral risk gate.",
+    )
+    analyze_parser.add_argument(
+        "--bucket",
+        choices=["source_code", "tests", "docs", "config_manifest", "all"],
+        default="source_code",
+        help="File classification bucket filter for hotspots and coupling (default source_code).",
+    )
+    analyze_parser.add_argument(
+        "--profile",
+        choices=["auto", "solo_oss", "team"],
+        default="auto",
+        help="Scoring profile mode override: auto, solo_oss, or team (default auto).",
+    )
+    analyze_parser.add_argument(
         "--json",
         dest="as_json",
         action="store_true",

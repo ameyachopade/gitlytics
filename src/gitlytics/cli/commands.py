@@ -235,14 +235,94 @@ def _cmd_stars(args, token: str | None) -> None:
 def _cmd_analyze(args) -> None:
     """Execute the `gitlytics analyze [path]` offline pure-Git analyzer."""
     import json
+    from pathlib import Path
 
-    from gitlytics.core.local_git import analyze_local_repo
+    from gitlytics.intelligence.local_git import analyze_local_repo, get_staged_files
+    from gitlytics.intelligence.risk_gate import evaluate_change_risk, load_local_repo_rules
+    from gitlytics.intelligence.scoring import calibrate_confidence
+
+    bucket = getattr(args, "bucket", "source_code") or "source_code"
+    raw_profile = getattr(args, "profile", "auto") or "auto"
+    profile_override = None if raw_profile == "auto" else raw_profile
+    explicit_files = list(getattr(args, "files", None) or [])
+    use_staged = bool(getattr(args, "staged", False))
+    risk_mode = bool(explicit_files or use_staged)
 
     try:
-        report = analyze_local_repo(args.path, days=args.days)
+        report = analyze_local_repo(
+            args.path,
+            days=args.days,
+            bucket_filter=bucket,
+            profile_override=profile_override,
+            include_diff_maintainability=not risk_mode,
+        )
+        if risk_mode:
+            target_files = list(explicit_files)
+            if use_staged:
+                for staged_path in get_staged_files(report["path"]):
+                    if staged_path not in target_files:
+                        target_files.append(staged_path)
+            rules = load_local_repo_rules(Path(report["path"]))
+            coverage = report.get("coverage") or {}
+            findings_list = report.get("engineering_findings") or []
+            confidence = (
+                float(findings_list[0]["confidence"])
+                if findings_list and findings_list[0].get("confidence") is not None
+                else calibrate_confidence(
+                    sampled_items=int(coverage.get("sampled_items") or report.get("total_commits") or 0),
+                    enriched_ratio=float(coverage.get("enriched_ratio", 1.0)),
+                    truncated=bool(coverage.get("truncated", False)),
+                )
+            )
+            risk_result = evaluate_change_risk(
+                target_files,
+                hotspots=report.get("hotspots") or [],
+                coupling_pairs=report.get("temporal_coupling") or [],
+                ownership=report.get("ownership") or {},
+                repo_rules=rules,
+                confidence=confidence,
+                coverage=coverage,
+            )
     except (ValueError, RuntimeError) as exc:
         _err(f"Error: {exc}")
         sys.exit(2)
+
+    if risk_mode:
+        risk_payload = {
+            "repo_name": report["repo_name"],
+            "branch": report["branch"],
+            "profile_mode": report["profile_mode"],
+            **risk_result.to_dict(),
+        }
+        if getattr(args, "as_json", False):
+            print(json.dumps(risk_payload, indent=2))
+            return
+        print(
+            f"\nGitlytics Pre-Edit Risk Gate - {report['repo_name']} ({report['branch']}) "
+            f"[{risk_result.risk_level.upper()}]"
+        )
+        print(f"Target files ({len(risk_result.target_files)}): {', '.join(risk_result.target_files) or 'none'}")
+        if risk_result.missing_cochange_files:
+            print("\nMissing Co-Change Partners:")
+            for item in risk_result.missing_cochange_files:
+                print(
+                    f"  - {item['file']} (coupled {round(item['coupling_ratio'] * 100)}% "
+                    f"with {item['coupled_with']}, {item['shared_commits']} shared commits)"
+                )
+        if risk_result.matched_rules:
+            print("\nMatched Repository Rules:")
+            for rule in risk_result.matched_rules:
+                print(f"  - [{rule['severity'].upper()}] {rule['id']} ({rule['pattern']}): {rule['message']}")
+        if risk_result.suggested_reviewers:
+            print("\nSuggested Reviewers:")
+            for rev in risk_result.suggested_reviewers:
+                print(f"  - {rev['author']} - {rev['reason']}")
+        if risk_result.guardrail_checks:
+            print("\nGuardrail Checks:")
+            for check in risk_result.guardrail_checks:
+                print(f"  - {check}")
+        print("")
+        return
 
     if getattr(args, "as_json", False):
         print(json.dumps(report, indent=2))
@@ -251,7 +331,14 @@ def _cmd_analyze(args) -> None:
     print(f"\nGitlytics Local Git Intelligence - {report['repo_name']} ({report['branch']})")
     if report.get("is_shallow"):
         print("Note: Shallow clone detected; commit velocity and bus factor reflect only available history.")
+    score_info = report.get("health_score_breakdown") or {}
+    score_str = (
+        f"{score_info['score']}/100 ({score_info['label']})"
+        if score_info.get("score") is not None
+        else score_info.get("label", "Insufficient Data")
+    )
     print(
+        f"Mode: {report.get('profile_mode', 'solo_oss')} | Score: {score_str} | "
         f"Window: {report['days']}d | Commits: {report['total_commits']} "
         f"({report['commits_per_week']}/wk) | Authors: {report['active_authors']} | Bus Factor: {report['bus_factor']}"
     )

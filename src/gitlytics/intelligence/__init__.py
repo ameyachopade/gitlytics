@@ -1,0 +1,96 @@
+# Copyright (c) 2026 Ameya Sanjay Chopade
+# SPDX-License-Identifier: LicenseRef-Apache-2.0-with-Commons-Clause
+"""Shared forge-agnostic deterministic intelligence engine."""
+
+from __future__ import annotations
+
+from .classifier import (
+    classify_author,
+    classify_file_bucket,
+    detect_profile_mode,
+    extract_coauthors,
+)
+from .diff_metrics import analyze_local_diff_maintainability
+from .hotspots import (
+    build_churn_findings,
+    compute_14d_rework_rate,
+    compute_temporal_coupling,
+)
+from .local_git import analyze_local_repo, get_staged_files
+from .models import (
+    AgreementStatus,
+    CapabilityLevel,
+    CoverageEnvelope,
+    EngineeringFinding,
+    EvidenceReference,
+    FileBucket,
+    HealthScoreBreakdown,
+    NormalizedAuthor,
+    NormalizedChangeRequest,
+    NormalizedCommit,
+    NormalizedFileChange,
+    NormalizedReviewEvent,
+    NormalizedVerificationRun,
+    PillarScore,
+    ProfileMode,
+    ProvenanceKind,
+    RepoRule,
+    RiskGateResult,
+    RiskLevel,
+    SeverityLevel,
+    TemporalCouplingPair,
+    WorkingAgreementResult,
+)
+from .ownership import compute_ownership_metrics
+from .risk_gate import evaluate_change_risk, glob_matches_path, load_local_repo_rules
+from .scoring import (
+    build_deterministic_recommendations,
+    calibrate_confidence,
+    compute_unified_health_score,
+    evaluate_working_agreements,
+    health_label_for_score,
+)
+
+__all__ = [
+    "AgreementStatus",
+    "CapabilityLevel",
+    "CoverageEnvelope",
+    "EngineeringFinding",
+    "EvidenceReference",
+    "FileBucket",
+    "HealthScoreBreakdown",
+    "NormalizedAuthor",
+    "NormalizedChangeRequest",
+    "NormalizedCommit",
+    "NormalizedFileChange",
+    "NormalizedReviewEvent",
+    "NormalizedVerificationRun",
+    "PillarScore",
+    "ProfileMode",
+    "ProvenanceKind",
+    "RepoRule",
+    "RiskGateResult",
+    "RiskLevel",
+    "SeverityLevel",
+    "TemporalCouplingPair",
+    "WorkingAgreementResult",
+    "analyze_local_diff_maintainability",
+    "analyze_local_repo",
+    "build_churn_findings",
+    "build_deterministic_recommendations",
+    "calibrate_confidence",
+    "classify_author",
+    "classify_file_bucket",
+    "compute_14d_rework_rate",
+    "compute_ownership_metrics",
+    "compute_temporal_coupling",
+    "compute_unified_health_score",
+    "detect_profile_mode",
+    "evaluate_change_risk",
+    "evaluate_working_agreements",
+    "extract_coauthors",
+    "get_staged_files",
+    "glob_matches_path",
+    "health_label_for_score",
+    "load_local_repo_rules",
+]
