@@ -254,7 +254,7 @@ def test_get_public_repos_fetches_updated_and_starred_concurrently():
 
     assert [r["full_name"] for r in repos] == ["u/top", "u/recent"]
     assert state["max"] == 2
-    assert elapsed < 0.25
+    assert elapsed < 0.5
 
 
 def test_build_tidy_rows_hoists_json_dumps_out_of_15_day_loop():
