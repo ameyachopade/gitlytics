@@ -1,0 +1,62 @@
+name: Gitlytics PR Risk Gate
+description: Zero-secret behavioral, rule, and import-cycle risk gate for GitHub Pull Requests.
+branding:
+  icon: shield
+  color: orange
+
+inputs:
+  mode:
+    description: "Gate mode: advisory (always exits 0) or blocking (exits 1 on high risk or blocking rules)."
+    required: false
+    default: "advisory"
+  base-ref:
+    description: "Optional base Git ref or SHA override."
+    required: false
+    default: ""
+  upload-sarif:
+    description: "Upload SARIF 2.1.0 findings to GitHub Code Scanning (requires security-events: write)."
+    required: false
+    default: "false"
+  coverage-file:
+    description: "Optional LCOV or Cobertura coverage report path."
+    required: false
+    default: ""
+  api-url:
+    description: "Optional Gitlytics API base URL for OIDC coverage upload."
+    required: false
+    default: "https://api.gitlytics.dev"
+  post-comment:
+    description: "Post or update a single sticky PR risk comment using the job-scoped GITHUB_TOKEN."
+    required: false
+    default: "true"
+
+outputs:
+  sarif-path:
+    description: "Path to the generated SARIF 2.1.0 report when upload-sarif is enabled and permitted."
+    value: ${{ steps.gate.outputs.sarif_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Gitlytics PR Risk Gate
+      id: gate
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        INPUT_COVERAGE_FILE: ${{ inputs.coverage-file }}
+        INPUT_API_URL: ${{ inputs.api-url }}
+        INPUT_POST_COMMENT: ${{ inputs.post-comment }}
+      run: |
+        if command -v python3 >/dev/null 2>&1; then
+          python3 -I -S "${{ github.action_path }}/run_gate.py"
+        else
+          python -I -S "${{ github.action_path }}/run_gate.py"
+        fi
+    - name: Upload SARIF report
+      if: ${{ always() && inputs.upload-sarif == 'true' && steps.gate.outputs.sarif_path != '' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.gate.outputs.sarif_path }}

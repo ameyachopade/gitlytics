@@ -65,6 +65,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
+    gate = subparsers.add_parser("gate", help="Check local change risk without a token.")
+    gate.add_argument("--base-ref", help="Compare against this revision (default: head's parent).")
+    gate.add_argument("--head-ref", help="Revision to inspect (default: HEAD).")
+    gate.add_argument("--files", nargs="+", help="Explicit repository-relative target paths.")
+    gate.add_argument("--staged", action="store_true", help="Compare the index with HEAD.")
+    gate.add_argument("--mode", choices=("advisory", "blocking"), default="advisory")
+    gate.add_argument("--sarif-out", metavar="PATH", help="Write SARIF 2.1.0 findings.")
+    gate.add_argument("--step-summary", metavar="PATH", help="Append Markdown diagnostics.")
+    gate.add_argument("--json", dest="as_json", action="store_true", help="Print risk as JSON.")
+
     # Fetch subcommand for ad-hoc traffic queries.
     fetch_parser = subparsers.add_parser(
         "fetch", help="Fetch traffic for one or all repositories."
@@ -297,6 +307,66 @@ def build_parser() -> argparse.ArgumentParser:
         "--api-base",
         default="https://api.gitlytics.dev",
         help="Hosted Gitlytics API base URL for widget embed generation.",
+    )
+
+    # Pre-release readiness gate and exported-symbol breaking-change check.
+    release_parser = subparsers.add_parser(
+        "release-check",
+        help="Evaluate local pre-release readiness and exported symbol breaking changes.",
+    )
+    release_parser.add_argument(
+        "--since-tag",
+        default=None,
+        help="Base Git tag or ref to diff against HEAD (auto-detects latest tag if omitted).",
+    )
+    release_parser.add_argument(
+        "--path",
+        default=".",
+        help="Path to the local Git repository (default current directory).",
+    )
+    release_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+
+    # Compact coverage parsing and zero-bloat upload subcommands.
+    coverage_parser = subparsers.add_parser(
+        "coverage",
+        help="Parse and upload compact LCOV or Cobertura coverage summaries.",
+    )
+    coverage_sub = coverage_parser.add_subparsers(
+        dest="coverage_command", help="Coverage actions"
+    )
+    cov_upload = coverage_sub.add_parser(
+        "upload",
+        help="Parse a coverage file locally and upload a compact <= 50 KB summary.",
+    )
+    cov_upload.add_argument(
+        "file",
+        help="Path to LCOV (lcov.info) or Cobertura XML (coverage.xml) report.",
+    )
+    cov_upload.add_argument(
+        "--repo",
+        required=True,
+        help="Target repository in 'owner/repo' format.",
+    )
+    cov_upload.add_argument(
+        "--sha",
+        default=None,
+        help="Commit SHA for the coverage snapshot (auto-detects git HEAD if omitted).",
+    )
+    cov_upload.add_argument(
+        "--api-url",
+        default="https://api.gitlytics.dev",
+        help="Gitlytics API base URL (default https://api.gitlytics.dev).",
+    )
+    cov_upload.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
     )
 
     return parser

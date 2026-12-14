@@ -269,6 +269,7 @@ class RiskGateResult(_SerializableModel):
     matched_rules: tuple[dict[str, Any], ...] = ()
     suggested_reviewers: tuple[dict[str, Any], ...] = ()
     guardrail_checks: tuple[str, ...] = ()
+    new_cycles: tuple[tuple[str, ...], ...] = ()
     ci_head_status: str | None = None
     confidence: float = 0.85
     coverage: dict[str, Any] | None = None
@@ -315,6 +316,7 @@ class RiskGateResult(_SerializableModel):
                 for rev in self.suggested_reviewers[:3]
             ],
             "guardrail_checks": list(self.guardrail_checks[:6]),
+            "new_cycles": [list(c) for c in self.new_cycles[:5]],
             "ci_head_status": self.ci_head_status,
             "confidence": self.confidence,
         }

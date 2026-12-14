@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .architecture import new_import_cycles
 from .classifier import classify_author, classify_file_bucket
 from .models import RepoRule, RiskGateResult, RiskLevel, SeverityLevel, TemporalCouplingPair
 
@@ -86,81 +87,214 @@ def _parse_bool_scalar(raw: str, default: bool = True) -> bool:
     return default
 
 
-def load_local_repo_rules(repo_dir: Path | str) -> list[RepoRule]:
-    """Safely parse optional `.gitlytics.yml` / `.gitlytics.yaml` rules using stdlib only.
+def _strip_unquoted_comment(raw: str) -> str:
+    """Strip a trailing YAML `# comment` only when outside single/double quotes."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < n and raw[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (i == 0 or raw[i - 1].isspace()):
+                return raw[:i].rstrip()
+        i += 1
+    return raw.strip()
 
-    Supports a declarative `rules:` list of mappings with `id`, `pattern`, `severity`,
-    `message`, optional `title`, and optional `enabled`. Never invokes PyYAML or `eval`.
+
+def _split_top_level(raw: str, delimiter: str) -> list[str]:
+    """Split a YAML flow fragment by delimiter while ignoring quotes and nested braces."""
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < n and raw[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth = max(0, depth - 1)
+            elif ch == delimiter and depth == 0:
+                parts.append(raw[start:i].strip())
+                start = i + 1
+        i += 1
+    tail = raw[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_inline_mapping(raw: str) -> dict[str, str]:
+    """Parse a single YAML flow mapping such as `{from: "ui/*", to: "db/*"}`."""
+    cleaned = _strip_unquoted_comment(raw).strip()
+    if not (cleaned.startswith("{") and cleaned.endswith("}")):
+        return {}
+    inner = cleaned[1:-1].strip()
+    if not inner:
+        return {}
+    result: dict[str, str] = {}
+    for entry in _split_top_level(inner, ","):
+        if ":" not in entry:
+            continue
+        # Partition on the first colon outside quotes.
+        in_single = False
+        in_double = False
+        colon_idx = -1
+        for idx, ch in enumerate(entry):
+            if in_double:
+                if ch == '"':
+                    in_double = False
+            elif in_single:
+                if ch == "'":
+                    in_single = False
+            else:
+                if ch == '"':
+                    in_double = True
+                elif ch == "'":
+                    in_single = True
+                elif ch == ":":
+                    colon_idx = idx
+                    break
+        if colon_idx == -1:
+            continue
+        key = _unquote_yaml_scalar(entry[:colon_idx]).strip().lower()
+        val = _unquote_yaml_scalar(entry[colon_idx + 1 :])
+        if key:
+            result[key] = val
+    return result
+
+
+def _parse_inline_list_of_mappings(raw: str) -> list[dict[str, str]]:
+    """Parse a YAML flow sequence of mappings such as `[{from: "ui/*", to: "db/*"}]`."""
+    cleaned = _strip_unquoted_comment(raw).strip()
+    if not (cleaned.startswith("[") and cleaned.endswith("]")):
+        return []
+    inner = cleaned[1:-1].strip()
+    if not inner:
+        return []
+    items: list[dict[str, str]] = []
+    for element in _split_top_level(inner, ","):
+        parsed = _parse_inline_mapping(element)
+        if parsed:
+            items.append(parsed)
+    return items
+
+
+def parse_repo_config(text: str) -> dict[str, Any]:
+    """Safely parse `.gitlytics.yml` / `.gitlytics.yaml` policy text using stdlib only.
+
+    Supports:
+    - `rules:` list of path-scoped mappings (`id`, `pattern`, `severity`, `message`, `title`, `enabled`)
+    - `deny_new_cycles: true|false` (opt-in cycle regression guard)
+    - `forbidden_imports:` block or inline list of `{from, to}` directed import boundaries
+
+    Never invokes PyYAML or `eval`.
     """
-    base = Path(repo_dir)
-    if not base.exists() or not base.is_dir():
-        return []
+    raw_rule_items: list[dict[str, str]] = []
+    raw_forbidden_items: list[dict[str, str]] = []
+    deny_new_cycles = False
 
-    base_resolved = base.resolve()
-    rule_file: Path | None = None
-    for candidate_name in (".gitlytics.yml", ".gitlytics.yaml"):
-        candidate = base / candidate_name
-        # Never follow symlinked rule files or paths resolving outside the repository root.
-        if candidate.is_symlink():
-            continue
-        if not candidate.is_file():
-            continue
-        try:
-            resolved_candidate = candidate.resolve()
-        except OSError:
-            continue
-        if not resolved_candidate.is_relative_to(base_resolved):
-            continue
-        rule_file = resolved_candidate
-        break
-    if rule_file is None:
-        return []
-
-    try:
-        if rule_file.stat().st_size > _MAX_RULES_FILE_BYTES:
-            return []
-        text = rule_file.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-
-    raw_items: list[dict[str, str]] = []
-    in_rules = False
-    rules_indent = -1
+    section: str | None = None
+    section_indent = -1
     current_item: dict[str, str] | None = None
 
-    for raw_line in text.splitlines():
+    def flush_item() -> None:
+        nonlocal current_item
+        if current_item is None:
+            return
+        if section == "rules":
+            raw_rule_items.append(current_item)
+        elif section == "forbidden_imports":
+            raw_forbidden_items.append(current_item)
+        current_item = None
+
+    for raw_line in (text or "").splitlines():
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         indent = len(raw_line) - len(raw_line.lstrip(" "))
 
-        if not in_rules:
-            if stripped == "rules:" or stripped.startswith("rules: #"):
-                in_rules = True
-                rules_indent = indent
+        if section is not None and indent <= section_indent and not stripped.startswith("-"):
+            flush_item()
+            section = None
+            section_indent = -1
+
+        if section is None:
+            if ":" not in stripped:
+                continue
+            key_raw, _, val_raw = stripped.partition(":")
+            key = key_raw.strip().lower()
+            val_clean = _strip_unquoted_comment(val_raw).strip()
+            if key == "rules":
+                if val_clean.startswith("["):
+                    raw_rule_items.extend(_parse_inline_list_of_mappings(val_clean))
+                elif not val_clean:
+                    section = "rules"
+                    section_indent = indent
+            elif key == "deny_new_cycles":
+                deny_new_cycles = _parse_bool_scalar(_unquote_yaml_scalar(val_raw), default=False)
+            elif key == "forbidden_imports":
+                if val_clean.startswith("["):
+                    raw_forbidden_items.extend(_parse_inline_list_of_mappings(val_clean))
+                elif not val_clean:
+                    section = "forbidden_imports"
+                    section_indent = indent
             continue
 
-        # Left the `rules:` top-level section when encountering another key at <= indent.
-        if indent <= rules_indent and not stripped.startswith("-"):
-            break
-
         if stripped.startswith("- ") or stripped == "-":
-            if current_item is not None:
-                raw_items.append(current_item)
-            current_item = {}
+            flush_item()
             remainder = stripped[1:].strip()
-            if remainder and ":" in remainder:
-                k, _, v = remainder.partition(":")
-                current_item[k.strip().lower()] = _unquote_yaml_scalar(v)
+            if remainder.startswith("{"):
+                current_item = _parse_inline_mapping(remainder)
+            else:
+                current_item = {}
+                if remainder and ":" in remainder:
+                    k, _, v = remainder.partition(":")
+                    current_item[k.strip().lower()] = _unquote_yaml_scalar(v)
         elif current_item is not None and ":" in stripped:
             k, _, v = stripped.partition(":")
             current_item[k.strip().lower()] = _unquote_yaml_scalar(v)
 
-    if current_item is not None:
-        raw_items.append(current_item)
+    flush_item()
 
     rules: list[RepoRule] = []
-    for idx, item in enumerate(raw_items[:_MAX_RULES_COUNT], start=1):
+    for idx, item in enumerate(raw_rule_items[:_MAX_RULES_COUNT], start=1):
         pattern = _normalize_rel_path(item.get("pattern") or item.get("path_pattern") or "")
         if not pattern:
             continue
@@ -184,7 +318,79 @@ def load_local_repo_rules(repo_dir: Path | str) -> list[RepoRule]:
                 enabled=True,
             )
         )
-    return rules
+
+    forbidden_imports: list[dict[str, str]] = []
+    for item in raw_forbidden_items[:_MAX_RULES_COUNT]:
+        if not _parse_bool_scalar(item.get("enabled", "true"), default=True):
+            continue
+        src_pat = _normalize_rel_path(item.get("from") or item.get("source") or "")
+        dst_pat = _normalize_rel_path(item.get("to") or item.get("target") or "")
+        if not src_pat or not dst_pat:
+            continue
+        entry: dict[str, str] = {"from": src_pat, "to": dst_pat}
+        if item.get("id"):
+            entry["id"] = item["id"].strip()
+        if item.get("severity"):
+            entry["severity"] = item["severity"].strip().lower()
+        if item.get("message"):
+            entry["message"] = item["message"].strip()
+        forbidden_imports.append(entry)
+
+    return {
+        "repo_rules": rules,
+        "deny_new_cycles": deny_new_cycles,
+        "forbidden_imports": forbidden_imports,
+    }
+
+
+def load_local_repo_config(repo_dir: Path | str) -> dict[str, Any]:
+    """Safely read and parse `.gitlytics.yml` / `.gitlytics.yaml` inside `repo_dir`."""
+    default_config: dict[str, Any] = {
+        "repo_rules": [],
+        "deny_new_cycles": False,
+        "forbidden_imports": [],
+    }
+    base = Path(repo_dir)
+    if not base.exists() or not base.is_dir():
+        return default_config
+
+    base_resolved = base.resolve()
+    rule_file: Path | None = None
+    for candidate_name in (".gitlytics.yml", ".gitlytics.yaml"):
+        candidate = base / candidate_name
+        # Never follow symlinked rule files or paths resolving outside the repository root.
+        if candidate.is_symlink():
+            continue
+        if not candidate.is_file():
+            continue
+        try:
+            resolved_candidate = candidate.resolve()
+        except OSError:
+            continue
+        if not resolved_candidate.is_relative_to(base_resolved):
+            continue
+        rule_file = resolved_candidate
+        break
+    if rule_file is None:
+        return default_config
+
+    try:
+        if rule_file.stat().st_size > _MAX_RULES_FILE_BYTES:
+            return default_config
+        text = rule_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return default_config
+
+    return parse_repo_config(text)
+
+
+def load_local_repo_rules(repo_dir: Path | str) -> list[RepoRule]:
+    """Safely parse optional `.gitlytics.yml` / `.gitlytics.yaml` rules using stdlib only.
+
+    Supports a declarative `rules:` list of mappings with `id`, `pattern`, `severity`,
+    `message`, optional `title`, and optional `enabled`. Never invokes PyYAML or `eval`.
+    """
+    return list(load_local_repo_config(repo_dir)["repo_rules"])
 
 
 def _segment_glob_match(pattern: str, text: str) -> bool:
@@ -304,6 +510,19 @@ def _coerce_rule(item: RepoRule | Mapping[str, Any]) -> RepoRule | None:
     )
 
 
+def _normalize_import_edges(edges: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
+    """Normalize source/target paths on directed import edges."""
+    normalized: list[dict[str, str]] = []
+    for edge in edges:
+        if not isinstance(edge, Mapping):
+            continue
+        src = _normalize_rel_path(str(edge.get("source") or ""))
+        dst = _normalize_rel_path(str(edge.get("target") or ""))
+        if src and dst:
+            normalized.append({"source": src, "target": dst})
+    return normalized
+
+
 def evaluate_change_risk(
     target_files: Sequence[str],
     *,
@@ -314,6 +533,11 @@ def evaluate_change_risk(
     ci_head_status: str | None = None,
     confidence: float = 0.85,
     coverage: Mapping[str, Any] | None = None,
+    import_edges: Sequence[Mapping[str, str]] | None = None,
+    base_import_edges: Sequence[Mapping[str, str]] | None = None,
+    baseline_import_edges: Sequence[Mapping[str, str]] | None = None,
+    deny_new_cycles: bool = False,
+    forbidden_imports: Sequence[Mapping[str, Any]] = (),
 ) -> RiskGateResult:
     """Evaluate pre-edit / pre-commit behavioral risk for a set of target files."""
     normalized_targets: list[str] = []
@@ -423,6 +647,88 @@ def evaluate_change_risk(
                     "severity": rule.severity,
                     "message": rule.message,
                     "matched_files": hits,
+                }
+            )
+
+    # Evaluate opt-in architectural import policies (directed forbidden imports & new cycles).
+    norm_head_edges = _normalize_import_edges(import_edges) if import_edges is not None else None
+    effective_base_raw = (
+        base_import_edges if base_import_edges is not None else baseline_import_edges
+    )
+    norm_base_edges = (
+        _normalize_import_edges(effective_base_raw) if effective_base_raw is not None else None
+    )
+
+    if forbidden_imports and norm_head_edges is not None and seen_targets:
+        for policy in forbidden_imports:
+            if not isinstance(policy, Mapping) or policy.get("enabled") is False:
+                continue
+            src_pat = _normalize_rel_path(str(policy.get("from") or policy.get("source") or ""))
+            dst_pat = _normalize_rel_path(str(policy.get("to") or policy.get("target") or ""))
+            if not src_pat or not dst_pat:
+                continue
+            violating_edges: list[tuple[str, str]] = []
+            violating_sources: set[str] = set()
+            for edge in norm_head_edges:
+                src = edge["source"]
+                dst = edge["target"]
+                if (
+                    src in seen_targets
+                    and glob_matches_path(src_pat, src)
+                    and glob_matches_path(dst_pat, dst)
+                ):
+                    violating_edges.append((src, dst))
+                    violating_sources.add(src)
+            if violating_sources:
+                ordered_hits = [p for p in normalized_targets if p in violating_sources]
+                rule_id = str(policy.get("id") or "forbidden_imports").strip() or "forbidden_imports"
+                raw_sev = str(policy.get("severity") or "high").strip().lower()
+                sev: SeverityLevel = (
+                    raw_sev if raw_sev in _VALID_SEVERITIES else "high"  # type: ignore[assignment]
+                )
+                sample = ", ".join(f"{s} -> {d}" for s, d in violating_edges[:3])
+                msg = (
+                    str(policy.get("message") or "").strip()
+                    or f"Forbidden import boundary ({src_pat} -> {dst_pat}): {sample}."
+                )
+                matched_rules.append(
+                    {
+                        "id": rule_id,
+                        "title": str(policy.get("title") or "Forbidden import boundary").strip(),
+                        "pattern": f"{src_pat} -> {dst_pat}",
+                        "severity": sev,
+                        "blocking": sev in ("critical", "high"),
+                        "message": msg,
+                        "matched_files": ordered_hits,
+                    }
+                )
+
+    # Require explicit opt-in and a known baseline snapshot before flagging new cycles.
+    detected_new_cycles: list[list[str]] = []
+    if (
+        deny_new_cycles
+        and norm_head_edges is not None
+        and norm_base_edges is not None
+        and seen_targets
+    ):
+        detected_new_cycles = new_import_cycles(norm_base_edges, norm_head_edges, seen_targets)
+        if detected_new_cycles:
+            cycle_files = [
+                p for p in normalized_targets
+                if any(p in cycle for cycle in detected_new_cycles)
+            ] or list(normalized_targets)
+            cycle_preview = "; ".join(" -> ".join(c) for c in detected_new_cycles[:3])
+            matched_rules.append(
+                {
+                    "id": "deny_new_cycles",
+                    "title": "Deny new import cycles",
+                    "pattern": "deny_new_cycles",
+                    "severity": "high",
+                    "blocking": True,
+                    "message": (
+                        f"Introduced {len(detected_new_cycles)} new import cycle(s): {cycle_preview}"
+                    ),
+                    "matched_files": cycle_files,
                 }
             )
 
@@ -540,6 +846,7 @@ def evaluate_change_risk(
         matched_rules=tuple(matched_rules),
         suggested_reviewers=tuple(suggested_reviewers),
         guardrail_checks=tuple(guardrail_checks),
+        new_cycles=tuple(tuple(cycle) for cycle in detected_new_cycles),
         ci_head_status=ci_head_status,
         confidence=round(float(confidence), 2),
         coverage=dict(coverage) if coverage is not None else None,
@@ -549,5 +856,7 @@ def evaluate_change_risk(
 __all__ = [
     "evaluate_change_risk",
     "glob_matches_path",
+    "load_local_repo_config",
     "load_local_repo_rules",
+    "parse_repo_config",
 ]

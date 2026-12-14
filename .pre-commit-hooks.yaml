@@ -1,0 +1,5 @@
+- id: gitlytics-risk-gate
+  name: Gitlytics staged change risk
+  entry: gitlytics gate --staged --mode advisory
+  language: python
+  pass_filenames: false

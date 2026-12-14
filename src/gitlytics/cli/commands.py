@@ -440,6 +440,122 @@ def _cmd_report(args) -> None:
         print(render_markdown_report(report))
 
 
+def _cmd_release_check(args) -> None:
+    """Execute the `gitlytics release-check` offline readiness gate."""
+    import json
+
+    from gitlytics.intelligence.release_readiness import run_local_release_check
+
+    try:
+        result = run_local_release_check(
+            repo_path=getattr(args, "path", ".") or ".",
+            since_tag=getattr(args, "since_tag", None),
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        _err(f"Release check error: {exc}")
+        sys.exit(2)
+
+    if getattr(args, "as_json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        print(result["release_notes_markdown"], end="")
+
+    if result.get("verdict") == "hold":
+        sys.exit(1)
+
+
+def _cmd_coverage(args) -> None:
+    """Execute `gitlytics coverage upload` using GITLYTICS_API_KEY."""
+    import json
+    import subprocess
+    from pathlib import Path
+
+    from gitlytics.intelligence.coverage import (
+        parse_coverage_summary,
+        upload_coverage_summary,
+    )
+
+    if getattr(args, "coverage_command", None) != "upload":
+        _err("Error: expected 'gitlytics coverage upload <file> --repo OWNER/REPO'.")
+        sys.exit(2)
+
+    try:
+        parsed_repos = parse_repo_names(args.repo)
+    except argparse.ArgumentTypeError as exc:
+        _err(f"Error: {exc}")
+        sys.exit(2)
+    if not parsed_repos or len(parsed_repos) != 1:
+        _err("Error: --repo must specify a single 'owner/repo' repository.")
+        sys.exit(2)
+    repo_slug = parsed_repos[0]
+
+    api_key = (os.environ.get("GITLYTICS_API_KEY") or "").strip()
+    if not api_key:
+        _err("Error: GITLYTICS_API_KEY environment variable is required to upload coverage.")
+        sys.exit(1)
+
+    sha = (getattr(args, "sha", None) or "").strip() or None
+    repo_root: Path | None = None
+    try:
+        root_proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if root_proc.returncode == 0 and root_proc.stdout.strip():
+            repo_root = Path(root_proc.stdout.strip()).resolve()
+        if not sha:
+            head_proc = subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD"],
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if head_proc.returncode == 0 and head_proc.stdout.strip():
+                sha = head_proc.stdout.strip()
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        pass
+
+    try:
+        summary = parse_coverage_summary(Path(args.file), repo_root=repo_root)
+        result = upload_coverage_summary(
+            summary,
+            repo=repo_slug,
+            bearer_token=api_key,
+            sha=sha,
+            api_url=getattr(args, "api_url", "https://api.gitlytics.dev"),
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        _err(f"Coverage error: {exc}")
+        sys.exit(2)
+    except RuntimeError as exc:
+        _err(f"Coverage upload error: {exc}")
+        sys.exit(1)
+
+    output = {
+        "repo": repo_slug,
+        "sha": sha,
+        "format": summary["format"],
+        "line_rate_pct": summary["line_rate_pct"],
+        "files_count": len(summary.get("files") or {}),
+        "bytes_sent": result["bytes_sent"],
+        "status": result["status"],
+    }
+    if getattr(args, "as_json", False):
+        print(json.dumps(output, indent=2))
+    else:
+        print(
+            f"Uploaded {output['format']} coverage for {repo_slug}: "
+            f"{output['line_rate_pct']:.2f}% across {output['files_count']} file(s) "
+            f"({output['bytes_sent']} bytes)."
+        )
+
+
 def main(argv=None) -> None:
     """Parse CLI arguments and dispatch to the matching subcommand."""
     parser = build_parser()
@@ -479,6 +595,20 @@ def main(argv=None) -> None:
         _cmd_report(args)
     elif args.command == "analyze":
         _cmd_analyze(args)
+    elif args.command == "gate":
+        from .gate import run_gate
+
+        try:
+            status = run_gate(args)
+        except (ValueError, RuntimeError, OSError) as exc:
+            _err(f"Gate error: {exc}")
+            sys.exit(2)
+        if status:
+            sys.exit(status)
+    elif args.command == "release-check":
+        _cmd_release_check(args)
+    elif args.command == "coverage":
+        _cmd_coverage(args)
     elif args.command == "mcp":
         from gitlytics.mcp.server import run_stdio_server
 

@@ -1,0 +1,1 @@
+var e={integrationsStatus:[`integrations-status`],emailVerificationStatus:[`email-verification-status`],discordStatus:[`integrations-discord-status`],emailStatus:[`integrations-email-status`],apiKeys:[`api-keys`],outboundWebhooks:[`integrations-outbound-webhooks`],workspaceIntelligence:[`workspace-intelligence`]};e.discordStatus,e.emailStatus;export{e as t};
