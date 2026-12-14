@@ -55,7 +55,13 @@ def export_json_database(
         return
 
     csv_files = sorted(
-        (f for f in data_dir_path.glob("traffic_*.csv") if _SYNC_CSV_RE.match(f.name)),
+        (
+            f
+            for f in data_dir_path.glob("traffic_*.csv")
+            if _SYNC_CSV_RE.match(f.name)
+            and not f.is_symlink()
+            and f.resolve().is_relative_to(data_dir_path)
+        ),
         key=lambda f: (len(f.stem), f.name),
     )
     if not csv_files:
@@ -79,6 +85,13 @@ def export_json_database(
 
     if not all_rows:
         return
+
+    if export_public_only:
+        # Filter before deduplication so an overlapping legacy row missing is_private
+        # can never overwrite a yearly row marked is_private=True.
+        all_rows = filter_public_only_rows(all_rows)
+        if not all_rows:
+            return
 
     # Deduplicate overlapping monthly/yearly rows, keeping the newest schema revision.
     if has_date and has_repo:
@@ -232,6 +245,8 @@ def _merge_csv_locked(df, csv_path: str) -> int:
     date_col = next((col for col, nk in field_pairs if nk == "date"), None)
     repo_col = next((col for col, nk in field_pairs if nk == "repository"), None)
 
+    from gitlytics.io.atomic import sanitize_csv_cell
+
     final_rows: list[dict[str, Any]] = []
     for record in existing_data.values():
         clean_row: dict[str, Any] = {}
@@ -241,6 +256,8 @@ def _merge_csv_locked(df, csv_path: str) -> int:
                 val = ""
             elif not isinstance(val, (str, bool, int, float)) and is_nullish(val):
                 val = ""
+            elif isinstance(val, str):
+                val = sanitize_csv_cell(val)
             clean_row[col] = val
         final_rows.append(clean_row)
 

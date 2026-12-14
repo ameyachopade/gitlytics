@@ -36,13 +36,34 @@ def _is_truthy(raw: str | None, *, default: bool = False) -> bool:
     return raw.strip().lower() in ("true", "1", "yes", "on")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP 3xx redirects so GITHUB_TOKEN is never forwarded cross-origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({msg})", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
 def _github_request_factory(
     repository: str,
     token: str,
     api_url: str = "https://api.github.com",
 ) -> Callable[[str, str, str | None], Any]:
     """Return a minimal stdlib GitHub REST requester scoped to one repository."""
-    base = f"{api_url.rstrip('/')}/repos/{repository.strip('/')}"
+    clean_api = (api_url or "https://api.github.com").strip().rstrip("/")
+    parsed_api = urllib.parse.urlparse(clean_api)
+    if parsed_api.scheme == "https":
+        if not parsed_api.netloc:
+            raise ValueError("api_url must include a valid hostname.")
+    elif parsed_api.scheme == "http":
+        if (parsed_api.hostname or "").lower() not in _LOOPBACK_HOSTS:
+            raise ValueError("Cleartext http:// api_url is only allowed for loopback hosts.")
+    else:
+        raise ValueError("api_url must use https:// (or http:// on loopback).")
+    base = f"{clean_api}/repos/{repository.strip('/')}"
 
     def request(method: str, path: str, body: str | None = None) -> Any:
         url = f"{base}/{path.lstrip('/')}"
@@ -58,7 +79,7 @@ def _github_request_factory(
             data = json.dumps({"body": body}).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=15) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
@@ -256,7 +277,8 @@ def main() -> int:
     can_upload_sarif = upload_sarif and not is_fork and bool(token)
     sarif_out: str | None = None
     if can_upload_sarif:
-        runner_temp = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+        runner_temp_env = (os.environ.get("RUNNER_TEMP") or "").strip()
+        runner_temp = Path(runner_temp_env) if runner_temp_env else Path(tempfile.mkdtemp(prefix="gitlytics-gate-"))
         sarif_out = str(runner_temp / "gitlytics-risk-gate.sarif")
 
     try:

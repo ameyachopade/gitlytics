@@ -14,7 +14,10 @@ from pathlib import Path
 
 def _write_json_safely(path: str, payload) -> None:
     """Write a JSON payload atomically via a temp file in the target folder."""
-    target = Path(path).resolve()
+    raw_target = Path(path)
+    if raw_target.is_symlink():
+        raise ValueError(f"Refusing to write JSON through symlink: {path}")
+    target = raw_target.parent.resolve() / raw_target.name
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(
         prefix=".tmp_json_", suffix=".json", dir=target.parent
@@ -32,16 +35,43 @@ def _write_json_safely(path: str, payload) -> None:
         raise
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_csv_cell(val):
+    """Neutralize spreadsheet formula prefixes in string CSV cells without altering numbers."""
+    if not isinstance(val, str) or not val:
+        return val
+    stripped = val.lstrip(" \t\r\n")
+    if val[0] in _CSV_FORMULA_PREFIXES or (stripped and stripped[0] in _CSV_FORMULA_PREFIXES):
+        # Preserve plain negative numeric strings (e.g. "-42", "-3.14") unchanged.
+        try:
+            float(val.strip())
+            if val[0] == "-":
+                return val
+        except ValueError:
+            pass
+        return "'" + val
+    return val
+
+
 def _write_csv_safely(path: str, df) -> None:
     """Write a DataFrame to CSV atomically so interrupted writes never truncate output."""
-    target = Path(path).resolve()
+    raw_target = Path(path)
+    if raw_target.is_symlink():
+        raise ValueError(f"Refusing to write CSV through symlink: {path}")
+    target = raw_target.parent.resolve() / raw_target.name
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(
         prefix=".tmp_csv_", suffix=".csv", dir=target.parent
     )
     os.close(fd)
     try:
-        df.to_csv(tmp_path, index=False)
+        safe_df = df.copy()
+        for col in safe_df.columns:
+            if safe_df[col].dtype == object or str(safe_df[col].dtype) == "string":
+                safe_df[col] = safe_df[col].map(sanitize_csv_cell)
+        safe_df.to_csv(tmp_path, index=False)
         os.replace(tmp_path, target)
     except BaseException:
         if os.path.exists(tmp_path):
@@ -56,7 +86,10 @@ def _write_csv_safely(path: str, df) -> None:
 def _csv_lock(csv_path: str, timeout: float = 30.0):
     """Hold a cross-platform advisory lock around a CSV read-modify-write cycle."""
     lock_path = os.path.abspath(csv_path) + ".lock"
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    if os.path.islink(lock_path):
+        raise ValueError(f"Refusing to open symlinked CSV lock file: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o644)
     locked = False
     try:
         deadline = time.monotonic() + timeout

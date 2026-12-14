@@ -26,6 +26,14 @@ _NPM_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._-]{0,63}/)?[a-z0-9][a-z0-9._-]{0,12
 _SKILLS_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")
 _HEX_COLOR_RE = re.compile(r"^#?[0-9a-fA-F]{3,8}$")
 _NAMED_COLOR_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,23}$")
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+def _validate_slug(field: str, value: Optional[str]) -> str:
+    cleaned = str(value or "").strip().lower()
+    if not cleaned or not _SLUG_RE.match(cleaned):
+        raise ValueError(f"Invalid {field} {value!r}: expected lowercase slug [a-z0-9_-].")
+    return cleaned
 
 
 def validate_safe_text(field: str, value: Optional[str], max_len: int = 64) -> Optional[str]:
@@ -122,7 +130,7 @@ def build_widget_embed(
         username = str(kwargs.get("username") or "").strip()
         if not _GITHUB_USER_RE.match(username):
             raise ValueError("Invalid GitHub username.")
-        card_type = validate_safe_text("card_type", kwargs.get("card_type") or "profile-card", 48)
+        card_type = _validate_slug("card_type", kwargs.get("card_type") or "profile-card")
         path = f"/api/cards/{card_type}/{username}.svg"
         default_alt = f"{username} {card_type}"
     elif kind == "tech_badge":
@@ -192,14 +200,12 @@ def build_widget_embed(
         path = f"/api/badge/skills/{owner}/{repo}.svg"
         default_alt = f"{owner}/{repo} skills"
     elif kind == "logo":
-        slug = validate_safe_text("slug", kwargs.get("slug"), 48)
-        if not slug:
-            raise ValueError("slug is required for logo.")
+        slug = _validate_slug("slug", kwargs.get("slug"))
         if "color" in params:
             params["icon_color"] = params.pop("color")
         if "label_color" in params:
             params["bg_color"] = params.pop("label_color")
-        path = f"/api/logos/{slug.lower()}.svg"
+        path = f"/api/logos/{slug}.svg"
         default_alt = slug
     elif kind == "star_history":
         owner, repo = _validate_repo(kwargs.get("owner"), kwargs.get("repo"))
@@ -209,13 +215,15 @@ def build_widget_embed(
         default_alt = f"{owner}/{repo} star history"
 
     alt = validate_safe_text("alt_text", kwargs.get("alt_text"), 100) or default_alt
+    md_alt = re.sub(r"[\[\]()]", "", alt)
     qs = urlencode(params)
     url = f"{api_base}{path}?{qs}" if qs else f"{api_base}{path}"
-    markdown = f"![{alt}]({url})"
+    markdown = f"![{md_alt}]({url})"
     img_html = f'<img src="{html.escape(url, quote=True)}" alt="{html.escape(alt, quote=True)}" />'
     if safe_href:
         escaped_href = html.escape(safe_href, quote=True)
-        markdown = f"[{markdown}]({safe_href})"
+        md_href = safe_href.replace("(", "%28").replace(")", "%29")
+        markdown = f"[{markdown}]({md_href})"
         img_html = f'<a href="{escaped_href}">{img_html}</a>'
 
     dark_theme = validate_safe_text("dark_theme", kwargs.get("dark_theme"), 48)

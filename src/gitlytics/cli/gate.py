@@ -515,6 +515,8 @@ def render_gate_markdown(risk_payload: Mapping[str, Any], *, mode: str = "adviso
 
 def _append_step_summary(path: str, markdown: str) -> None:
     target = Path(path)
+    if target.is_symlink():
+        raise ValueError(f"Refusing to write step summary through symlink: {path}")
     target.parent.mkdir(parents=True, exist_ok=True)
     needs_leading_newline = False
     if target.exists():
@@ -533,6 +535,8 @@ def _append_step_summary(path: str, markdown: str) -> None:
 def _write_sarif(path: str, risk_payload: Mapping[str, Any]) -> None:
     report = build_sarif_report(risk_payload, tool_version=__version__)
     target = Path(path)
+    if target.is_symlink():
+        raise ValueError(f"Refusing to write SARIF report through symlink: {path}")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
@@ -589,7 +593,10 @@ def execute_gate(
             resolved_head = _resolve_commit_ref(toplevel, "HEAD", required=True)
         if resolved_base is None and resolved_head is not None:
             resolved_base = _resolve_commit_ref(toplevel, f"{resolved_head}^", required=False)
-        config = _read_policy_from_commit(toplevel, resolved_head)
+        # Load .gitlytics.yml from the trusted base commit in diff mode so untrusted PR
+        # head commits cannot weaken or delete blocking risk-gate rules.
+        policy_ref = resolved_base if resolved_base is not None else resolved_head
+        config = _read_policy_from_commit(toplevel, policy_ref)
         if explicit_files:
             target_files = explicit_files
         elif resolved_base:

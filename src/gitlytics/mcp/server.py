@@ -213,11 +213,14 @@ class LocalMcpServer:
                 "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
             }
         if name == "create_badge_row":
-            owner = str(args.get("owner") or "").strip()
-            repo = str(args.get("repo") or "").strip()
-            if not owner or not repo:
+            owner_raw = str(args.get("owner") or "").strip()
+            repo_raw = str(args.get("repo") or "").strip()
+            if not owner_raw or not repo_raw:
                 raise ValueError("owner and repo are required for prompt 'create_badge_row'.")
-            theme = str(args.get("theme") or "gitlytics-dark").strip()
+            owner, repo = _resolve_dep("validate_owner_repo")(owner_raw, repo_raw)
+            from gitlytics.mcp.widget_tools import _validate_slug
+
+            theme = _validate_slug("theme", args.get("theme") or "gitlytics-dark")
             text = (
                 f"Build a unified Gitlytics badge row for {owner}/{repo}.\n"
                 f"Call local_build_widget_batch once with defaults={{owner: '{owner}', repo: '{repo}', theme: '{theme}', variant: 'clay'}}, "

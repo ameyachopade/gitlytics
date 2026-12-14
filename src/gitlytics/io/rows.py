@@ -245,7 +245,7 @@ def filter_public_only_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             has_private = True
             repo = row.get("repository")
             if not is_nullish(repo):
-                private_repos.add(str(repo))
+                private_repos.add(str(repo).strip().casefold())
 
     if not has_private:
         return list(rows)
@@ -255,7 +255,7 @@ def filter_public_only_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if to_bool(row.get("is_private")):
             continue
         repo = row.get("repository")
-        if private_repos and not is_nullish(repo) and str(repo) in private_repos:
+        if private_repos and not is_nullish(repo) and str(repo).strip().casefold() in private_repos:
             continue
         filtered.append(row)
     return filtered

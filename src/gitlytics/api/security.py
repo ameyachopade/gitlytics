@@ -82,6 +82,24 @@ class _SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
+        # Enforce Host header allowlist on every HTTP request to block DNS rebinding
+        # even for GET endpoints that browsers can invoke without Origin/Referer.
+        host_vals = [
+            hdr_val.decode("latin-1", errors="ignore").strip()
+            for hdr_name, hdr_val in (scope.get("headers") or ())
+            if hdr_name.lower() == b"host"
+        ]
+        if len(host_vals) != 1 or not _is_trusted_host(host_vals[0]):
+            body = b'{"detail":"Untrusted Host header."}'
+            headers = [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+                *self.extra_headers,
+            ]
+            await send({"type": "http.response.start", "status": 403, "headers": headers})
+            await send({"type": "http.response.body", "body": body})
+            return
+
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers", []))
@@ -161,11 +179,14 @@ def _require_upload_access(
 
 
 def _require_browser_same_origin(request: Request) -> None:
-    """Reject cross-origin browser requests and non-JSON browser POSTs."""
+    """Reject untrusted Host headers, cross-origin browser requests, and non-JSON browser POSTs."""
     headers = getattr(request, "headers", None) or {}
+    host = headers.get("host") or ""
+    if not _is_trusted_host(host):
+        raise HTTPException(status_code=403, detail="Untrusted Host header.")
     origin = headers.get("origin") or headers.get("referer")
     if origin:
-        if not _is_same_host_origin(origin, headers.get("host") or ""):
+        if not _is_same_host_origin(origin, host):
             raise HTTPException(
                 status_code=403, detail="Cross-origin request rejected."
             )

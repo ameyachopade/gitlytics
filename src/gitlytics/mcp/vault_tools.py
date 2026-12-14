@@ -104,16 +104,20 @@ def list_vault_files(data_dir: Path) -> list[dict[str, Any]]:
     """List valid traffic_*.csv archive files inside data_dir with byte sizes."""
     if not data_dir.exists() or not data_dir.is_dir():
         return []
+    resolved_dir = data_dir.resolve()
     files: list[dict[str, Any]] = []
     # Sort by (len(stem), name) so yearly archives (traffic_2026.csv) are read
     # before monthly archives (traffic_2026-11.csv) and fresher monthly rows win.
     for entry in sorted(data_dir.iterdir(), key=lambda f: (len(f.stem), f.name)):
-        if entry.is_file() and _CSV_FILE_RE.match(entry.name):
-            try:
-                size = entry.stat().st_size
-            except OSError:
-                size = 0
-            files.append({"name": entry.name, "size_bytes": size})
+        if entry.is_symlink() or not entry.is_file() or not _CSV_FILE_RE.match(entry.name):
+            continue
+        try:
+            if not entry.resolve().is_relative_to(resolved_dir):
+                continue
+            size = entry.stat().st_size
+        except OSError:
+            continue
+        files.append({"name": entry.name, "size_bytes": size})
     return files
 
 
@@ -170,14 +174,23 @@ def query_csv_vault(
     files_read = 0
     files_skipped = 0
 
+    resolved_dir = data_dir.resolve()
     for entry in sorted(data_dir.iterdir(), key=lambda f: (len(f.stem), f.name)):
-        if not entry.is_file() or not _CSV_FILE_RE.match(entry.name):
+        if entry.is_symlink() or not entry.is_file() or not _CSV_FILE_RE.match(entry.name):
+            continue
+        try:
+            if not entry.resolve().is_relative_to(resolved_dir):
+                continue
+        except OSError:
             continue
         if not csv_archive_may_overlap_cutoff(entry.name, cutoff):
             files_skipped += 1
             continue
         try:
             cols, rows = read_vault_csv_cached(entry)
+            col_set = {str(c).strip().lower() for c in cols}
+            if "date" not in col_set or not ({"repository", "repo"} & col_set):
+                continue
             if rows:
                 all_cols.update(cols)
                 all_rows.extend(rows)

@@ -171,11 +171,14 @@ def get_traffic(request: Request, token: str = Body("", embed=True)):
         if not data_dir_path.exists():
             logger.warning(f"Data directory '{data_dir}' does not exist.")
         else:
+            resolved_dir = data_dir_path.resolve()
             csv_files = sorted(
                 (
                     f
                     for f in data_dir_path.glob("traffic_*.csv")
                     if _SYNC_CSV_RE.match(f.name)
+                    and not f.is_symlink()
+                    and (not os.path.exists(f) or f.resolve().is_relative_to(resolved_dir))
                 ),
                 key=lambda f: (len(f.stem), f.name),
             )
@@ -369,9 +372,21 @@ async def upload_csv(
 
 
 @router.get("/api/local/vault")
-def get_local_vault(request: Request):
+def get_local_vault(request: Request, authorization: str | None = Header(default=None)):
     """Return offline CSV vault summary and rows for the unified Local Vault Console."""
     _require_browser_same_origin(request)
+    caller_login: str | None = None
+    if not _env_token_allowed():
+        # Non-loopback / shared dashboard binds must never expose local CSV vaults
+        # unauthenticated; require a valid Bearer token and scope rows to caller_login.
+        tok = (authorization or "").strip()
+        if tok.lower().startswith("bearer "):
+            tok = tok[7:].strip()
+        if not tok:
+            raise HTTPException(status_code=401, detail="Authentication required for vault access.")
+        ok, caller_login = cache._validate_token_cached(tok)
+        if not ok or not caller_login:
+            raise HTTPException(status_code=401, detail="Invalid token")
     data_dir = os.environ.get("GITLYTICS_DATA_DIR") or "./data"
     data_dir_path = Path(data_dir)
     if not data_dir_path.exists() or not data_dir_path.is_dir():
@@ -387,8 +402,15 @@ def get_local_vault(request: Request):
             "traffic": [],
         }
 
+    resolved_dir = data_dir_path.resolve()
     csv_files = sorted(
-        (f for f in data_dir_path.glob("traffic_*.csv") if _SYNC_CSV_RE.match(f.name)),
+        (
+            f
+            for f in data_dir_path.glob("traffic_*.csv")
+            if _SYNC_CSV_RE.match(f.name)
+            and not f.is_symlink()
+            and f.resolve().is_relative_to(resolved_dir)
+        ),
         key=lambda f: (len(f.stem), f.name),
     )
     if not csv_files:
@@ -429,6 +451,9 @@ def get_local_vault(request: Request):
         }
 
     df = pd.concat(dfs, ignore_index=True)
+    if caller_login:
+        owner_prefix = f"{caller_login.lower()}/"
+        df = df[df["repository"].astype(str).str.strip().str.lower().str.startswith(owner_prefix)]
     df = df.drop_duplicates(subset=["date", "repository"], keep="last")
     df = df.replace([float("inf"), float("-inf")], None).where(pd.notnull(df), None)
     traffic = build_react_payload(df, deep_stats=None)

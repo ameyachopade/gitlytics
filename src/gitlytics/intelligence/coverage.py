@@ -442,6 +442,17 @@ def compute_uncovered_hotspots(
     return ranked[:safe_limit]
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP 3xx redirects so Bearer/OIDC tokens are never forwarded cross-origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({msg})", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
 def request_github_oidc_token(
     *,
     audience: str = "https://api.gitlytics.dev",
@@ -454,7 +465,7 @@ def request_github_oidc_token(
     """
     req_url = (os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL") or "").strip()
     req_token = (os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN") or "").strip()
-    if not req_url or not req_token:
+    if not req_url or not req_token or not req_url.startswith("https://"):
         return None
 
     sep = "&" if "?" in req_url else "?"
@@ -469,7 +480,7 @@ def request_github_oidc_token(
         method="GET",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
+        with _NO_REDIRECT_OPENER.open(request, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
     except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
         return None
@@ -491,8 +502,15 @@ def upload_coverage_summary(
     if not _REPO_SLUG_RE.match(clean_repo):
         raise ValueError(f"Invalid repository slug {repo!r}: expected 'owner/repo'.")
     clean_api = (api_url or "https://api.gitlytics.dev").strip().rstrip("/")
-    if not clean_api.startswith(("https://", "http://")):
-        raise ValueError("api_url must start with https:// or http://.")
+    parsed_api = urllib.parse.urlparse(clean_api)
+    if parsed_api.scheme == "https":
+        if not parsed_api.netloc:
+            raise ValueError("api_url must include a valid hostname.")
+    elif parsed_api.scheme == "http":
+        if (parsed_api.hostname or "").lower() not in _LOOPBACK_HOSTS:
+            raise ValueError("Cleartext http:// api_url is only allowed for loopback hosts.")
+    else:
+        raise ValueError("api_url must use https:// (or http:// on loopback).")
     clean_token = (bearer_token or "").strip()
     if not clean_token:
         raise ValueError("Bearer token is required for coverage upload.")
@@ -528,7 +546,7 @@ def upload_coverage_summary(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             parsed = json.loads(raw) if raw.strip() else {}
             return {

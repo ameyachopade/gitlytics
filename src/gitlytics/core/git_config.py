@@ -49,25 +49,42 @@ def _resolve_git_config_file(start_dir: Path) -> Optional[Path]:
     current = start_dir.resolve()
     for directory in (current, *current.parents):
         dot_git = directory / ".git"
+        if dot_git.is_symlink():
+            return None
         if dot_git.is_dir():
             cfg = dot_git / "config"
-            if cfg.is_file():
-                return cfg
+            if cfg.is_file() and not cfg.is_symlink():
+                try:
+                    if cfg.stat().st_size <= 65536:
+                        return cfg
+                except OSError:
+                    return None
         elif dot_git.is_file():
             # Worktrees and submodules store a `gitdir: <path>` pointer file.
             try:
+                if dot_git.stat().st_size > 4096:
+                    return None
                 text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
                 return None
             if text.lower().startswith("gitdir:"):
                 raw_target = text.split(":", 1)[1].strip()
+                # Reject Windows UNC / network paths and control characters.
+                if not raw_target or raw_target.startswith(("\\\\", "//")) or "\x00" in raw_target:
+                    return None
                 target = Path(raw_target)
                 if not target.is_absolute():
                     target = (directory / target).resolve()
+                else:
+                    target = target.resolve()
                 # Worktree config lives either in gitdir/config or commondir/config.
                 for candidate in (target / "config", target.parent.parent / "config"):
-                    if candidate.is_file():
-                        return candidate
+                    if candidate.is_file() and not candidate.is_symlink():
+                        try:
+                            if candidate.stat().st_size <= 65536:
+                                return candidate
+                        except OSError:
+                            continue
             return None
     return None
 
