@@ -3,19 +3,19 @@
 <img src="https://raw.githubusercontent.com/ameyachopade/gitlytics/main/assets/logo.png" alt="Gitlytics Logo" width="140" />
 
 # Gitlytics
-### Git Intelligence for Teams & AI Agents - Telemetry, Local `.git` Analysis, MCP & Widgets
+### Code Intelligence, Security Scanning, Code Guard, AST Architecture, MCP & Developer Analytics
 
 [![Python](https://api.gitlytics.dev/api/badge/tech.svg?slug=python&style=icon_label_value&label=Python&value=3.11%2B&theme=gitlytics-dark&variant=clay)](https://www.python.org/) <!-- Python-3.11+ -->
 [![FastAPI](https://api.gitlytics.dev/api/badge/tech.svg?slug=fastapi&style=icon_label_value&label=Backend&value=FastAPI&theme=gitlytics-dark&variant=clay)](https://fastapi.tiangolo.com/)
 [![React](https://api.gitlytics.dev/api/badge/tech.svg?slug=react&style=icon_label_value&label=Frontend&value=React+19&theme=gitlytics-dark&variant=clay)](https://react.dev/)
-[![GitHub Action](https://api.gitlytics.dev/api/badge/tech.svg?slug=githubactions&style=icon_label_value&label=Action&value=Traffic+Sync&theme=gitlytics-dark&variant=clay)](https://github.com/ameyachopade/gitlytics-github-traffic-automation)
+[![GitHub Action](https://api.gitlytics.dev/api/badge/tech.svg?slug=githubactions&style=icon_label_value&label=Action&value=CI+Automation&theme=gitlytics-dark&variant=clay)](https://github.com/ameyachopade/gitlytics-github-traffic-automation)
 
 <br/>
 
-**Git Intelligence for Teams & AI Agents.**  
-Archive repository traffic past the 14-day cliff, run 100% offline pure-Git engineering audits (`gitlytics analyze .`), serve live telemetry to coding agents over MCP, and launch the unified local dashboard in seconds.
+**Code Intelligence & Engineering Platform for Teams & AI Agents.**  
+Run 100% offline pure-Git audits and multi-language AST risk gates (`gitlytics analyze .`, `gitlytics gate`), review and auto-fix PRs with **Code Guard**, scan for 91-CWE SAST & supply-chain vulnerabilities with **Security Deep Scan**, triage PRs and issues in **Triage Inbox**, serve live engineering context over **MCP**, and archive long-term repository telemetry.
 
-> **What ships in the `pip install gitlytics` wheel:** the CLI (including `gitlytics analyze .` and `gitlytics mcp`), the Python SDK, and the unified local React dashboard. The **hosted SVG and 2x PNG profile cards, charts, and tech-badge renderer is a separate hosted service** at [`api.gitlytics.dev`](https://api.gitlytics.dev) - the wheel does not contain a card generator. See [The Gitlytics Ecosystem](#-the-gitlytics-ecosystem).
+> **What ships in the `pip install gitlytics` wheel:** the CLI (`analyze`, `gate`, `release-check`, `coverage`, `fetch`, `sync`, `doctor`, `report`, `stars`, `dashboard`, `mcp`), the Python SDK, and the unified local React dashboard. Cloud workspace features (**Code Guard**, **Security Deep Scan & Delta Scan**, **Triage Inbox**, **Cloud AST**) and the **hosted SVG and 2x PNG profile cards, charts, and tech-badge renderer** run as hosted services at [`dashboard.gitlytics.dev`](https://dashboard.gitlytics.dev) and [`api.gitlytics.dev`](https://api.gitlytics.dev) - the wheel does not contain a card generator. See [The Gitlytics Ecosystem](#-the-gitlytics-ecosystem).
 
 <!-- GITLYTICS:ECOSYSTEM_BADGES:START -->
 [![PyPI](https://api.gitlytics.dev/api/badge/pypi/gitlytics.svg?label=PyPI&color=E25A1C&theme=gitlytics-dark&variant=clay)](https://pypi.org/project/gitlytics/)
@@ -44,12 +44,13 @@ Archive repository traffic past the 14-day cliff, run 100% offline pure-Git engi
 
 | Feature | Description |
 | :--- | :--- |
-| **🚨 14-Day Limit Defeated** | Automatically snapshot & merge repository views, clones, referrers, and paths indefinitely. |
+| **🔐 Code Guard, Deep Scan & Triage (Cloud)** | In the hosted workspace at [`dashboard.gitlytics.dev`](https://dashboard.gitlytics.dev): **Code Guard** AI reviewer with blast radius & 1-click Fix PRs, **Security Deep Scan & Delta Scan** (91-CWE SAST, secrets, OSV.dev + Dependabot, AST reachability, SARIF export, Save Learning, optional BYOK AI review), and **Triage Inbox** with DORA metrics. |
 | **🛡️ PR Risk Gate & Release Check** | Run `gitlytics gate` (SARIF 2.1.0 + sticky PR comments), `gitlytics release-check` (5-language AST breaking changes), and `gitlytics coverage upload` (zero-secret OIDC <= 50 KB) locally or in CI. |
 | **🧩 Offline AST & Engineering Intelligence** | Pure-Git offline analysis for cyclic dependencies (Tarjan SCC), God Modules, Mermaid `.mmd` graphs, AI Code Durability, Agent Readiness, CODEOWNERS drift, and DORA metrics. |
 | **🤖 AI Health Scorecards & Alerts** | 4-pillar health diagnostics with Measured vs AI Synthesis provenance, plus Discord, Email Weekly Monday Brief, and Signed Outbound Webhooks (`X-Gitlytics-Signature-256`). |
-| **🎨 Hosted SVG Cards & Ecosystem Badges** | The hosted service at [`api.gitlytics.dev`](https://api.gitlytics.dev) renders 50 profile-card slugs in 50 unified themes across 50 visual styles, 200 tech-logo capsules, plus live `used_by.svg` (ecosyste.ms) and `openssf.svg` (deps.dev) repo badges. Not part of the pip package. |
 | **🔌 MCP Server & Agent Skills** | Connect AI agents via 1-click OAuth ([`api.gitlytics.dev/mcp-oauth`](https://api.gitlytics.dev/mcp-oauth)), zero-login public mode ([`api.gitlytics.dev/mcp`](https://api.gitlytics.dev/mcp)), offline stdio (`gitlytics mcp`), or 4 skills via `npx skills add ameyachopade/gitlytics-plugin -g`. |
+| **📈 Long-Term Telemetry & CSV Vaults** | Automatically snapshot, deduplicate, and archive repository views, clones, referrers, paths, stars, and releases into portable CSV vaults or cloud storage indefinitely. |
+| **🎨 Hosted SVG Cards & Ecosystem Badges** | The hosted service at [`api.gitlytics.dev`](https://api.gitlytics.dev) renders 50 profile-card slugs in 50 unified themes across 50 visual styles, 200 tech-logo capsules, plus live `used_by.svg` (ecosyste.ms) and `openssf.svg` (deps.dev) repo badges. Not part of the pip package. |
 
 ---
 
@@ -163,21 +164,12 @@ Generate clean capsule badges for your tech stack. Supports official brand logos
 
 ---
 
-## 🔄 How the Traffic Engine Works
+## 🔄 How the Platform & Sync Engine Work
 
-GitHub only preserves **14 days of historical traffic data**. Gitlytics automates historical aggregation into an append-only archive:
+Gitlytics combines local offline `.git` / AST intelligence (`gitlytics analyze .`, `gitlytics gate`, `gitlytics release-check`) with automated repository telemetry archiving (`gitlytics sync`) and hosted cloud workflows (**Code Guard**, **Security Deep Scan & Delta Scan**, **Triage Inbox**, **MCP Server**, **Embed Studio**, and **Developer Portfolio**).
 
-```mermaid
-flowchart LR
-    A["GitHub Traffic API\n(14-Day Rolling Window)"] -->|Automated Snapshot| B["Gitlytics Sync Engine"]
-    B -->|Deduplicate & Merge| C[("Persistent CSV / Cloud DB\n(Indefinite Retention)")]
-    C --> D["Interactive Dashboard"]
-    C --> E["Hosted SVG Profile Cards\n(api.gitlytics.dev)"]
-    C --> F["AI Health Reports"]
-```
-
-### ⚡ Setup in Under 2 Minutes:
-Use our pre-configured companion GitHub Action that runs automatically every 13 days to snapshot and backup your data:
+### ⚡ Automated Telemetry Archiving:
+Use our companion GitHub Action to continuously snapshot and archive repository metrics on a weekly schedule:
 
 👉 **[Deploy the Gitlytics GitHub Traffic Automation Action](https://github.com/ameyachopade/gitlytics-github-traffic-automation)**
 
@@ -201,7 +193,7 @@ pip install "gitlytics[mcp]"
 ## 💻 CLI Quick Reference
 
 ```bash
-# 1. Fetch live 14-day traffic and display formatted ASCII tables
+# 1. Fetch live repository traffic and display formatted ASCII tables
 gitlytics fetch --token "ghp_your_token" --print-table
 
 # 2. Filter specific metrics (e.g., views, clones, referrers)
@@ -241,7 +233,7 @@ gitlytics coverage upload coverage.xml --repo owner/repo
 The local CLI (`gitlytics analyze .`, `gitlytics gate`, `gitlytics release-check`), `analyze_local_repo` MCP tool, and dashboard Git tab inspect the checked-out repository without a GitHub token or network calls:
 
 - **AST Architecture (`architecture.py`)**: Detects cyclic dependencies via Tarjan SCC, identifies God Modules, builds monorepo import graphs, exports deterministic Mermaid `.mmd` diagrams, and enforces declarative `.gitlytics.yml` guardrails including `deny_new_cycles` and `forbidden_imports`.
-- **AI Code Durability (`ai_durability.py`)**: Tracks 14-day rework and churn durability on recent edits to flag fragile code paths early.
+- **AI Code Durability (`ai_durability.py`)**: Tracks short-term rework and churn durability on recent edits to flag fragile code paths early.
 - **Agent Readiness (`agent_readiness.py`)**: Scores repository readiness (0-100) for AI coding agents across `AGENTS.md`, instruction files, setup workflows, `.gitlytics.yml`, `llms.txt`, and cycle/CI hygiene.
 - **CODEOWNERS & Ownership (`codeowners.py`)**: Detects CODEOWNERS drift, bus-factor concentration, and suggests active human reviewers.
 - **DORA Delivery Metrics (`dora.py`)**: Computes deployment frequency, lead time, change failure signals, and recovery cadence from repository history and releases.
