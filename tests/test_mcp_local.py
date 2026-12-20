@@ -170,17 +170,27 @@ def test_local_build_widget_batch_and_new_badge_kinds():
 
 
 def test_local_vault_granularity_pruning_summary_resources_prompts_and_batch(tmp_path):
+    from datetime import date, timedelta
+
+    # Keep test dates anchored to today so they always fall in the 30-day window
+    # across two distinct ISO weeks.
+    today = date.today()
+    this_monday = today - timedelta(days=today.weekday())
+    prev_monday = this_monday - timedelta(days=7)
+    d1, d2, d3 = prev_monday, prev_monday + timedelta(days=1), this_monday
+
     # Older archive outside the 30-day window should be pruned before reading
     (tmp_path / "traffic_2022-01.csv").write_text(
         "date,repo,views,unique_visitors,clones,unique_cloners\n"
         "2022-01-10,ameyachopade/old,999,500,100,50\n",
         encoding="utf-8",
     )
-    (tmp_path / "traffic_2026-11.csv").write_text(
+    month_file = f"traffic_{this_monday.strftime('%Y-%m')}.csv"
+    (tmp_path / month_file).write_text(
         "date,repo,views,unique_visitors,clones,unique_cloners\n"
-        "2026-11-16,ameyachopade/gitlytics,60,30,10,6\n"
-        "2026-11-17,ameyachopade/gitlytics,40,20,5,4\n"
-        "2026-11-24,ameyachopade/gitlytics,100,50,15,10\n",
+        f"{d1.isoformat()},ameyachopade/gitlytics,60,30,10,6\n"
+        f"{d2.isoformat()},ameyachopade/gitlytics,40,20,5,4\n"
+        f"{d3.isoformat()},ameyachopade/gitlytics,100,50,15,10\n",
         encoding="utf-8",
     )
 
