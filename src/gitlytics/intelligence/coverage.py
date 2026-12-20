@@ -173,44 +173,50 @@ def _parse_cobertura(
     da_by_file: dict[str, dict[int, int]] = {}
     fallback_by_file: dict[str, tuple[int, int]] = {}
 
-    for elem in root.iter():
-        if _strip_xml_ns(elem.tag).lower() != "class":
-            continue
-        raw_filename = elem.attrib.get("filename") or ""
-        rel_path = _normalize_coverage_path(raw_filename, repo_root=repo_root)
-        if not rel_path:
-            continue
+    # Single-pass iterative traversal prevents O(N^2) work on nested <class> tags.
+    max_depth = 64
+    stack: list[tuple[ET.Element, Optional[str], int]] = [(root, None, 0)]
+    while stack:
+        elem, current_file, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError("Cobertura XML exceeds maximum allowed element nesting depth.")
 
-        line_map: dict[int, int] = {}
-        for child in elem.iter():
-            if _strip_xml_ns(child.tag).lower() != "line":
-                continue
-            num_raw = child.attrib.get("number")
-            hits_raw = child.attrib.get("hits")
-            if num_raw is None or hits_raw is None:
-                continue
-            try:
-                lineno = int(num_raw)
-                hits = int(float(hits_raw))
-            except ValueError:
-                continue
-            line_map[lineno] = max(line_map.get(lineno, 0), max(0, hits))
-
-        if line_map:
-            existing = da_by_file.setdefault(rel_path, {})
-            for lineno, hits in line_map.items():
-                existing[lineno] = max(existing.get(lineno, 0), hits)
-        else:
-            valid_raw = elem.attrib.get("lines-valid")
-            covered_raw = elem.attrib.get("lines-covered")
-            if valid_raw is not None and covered_raw is not None:
+        tag = _strip_xml_ns(elem.tag).lower()
+        next_file = current_file
+        if tag == "class":
+            raw_filename = elem.attrib.get("filename") or ""
+            rel_path = _normalize_coverage_path(raw_filename, repo_root=repo_root)
+            if rel_path:
+                next_file = rel_path
+                valid_raw = elem.attrib.get("lines-valid")
+                covered_raw = elem.attrib.get("lines-covered")
+                if valid_raw is not None and covered_raw is not None:
+                    try:
+                        found = max(0, int(valid_raw))
+                        hit = max(0, min(found, int(covered_raw)))
+                    except ValueError:
+                        found = -1
+                        hit = -1
+                    if found >= 0:
+                        prev_hit, prev_found = fallback_by_file.get(rel_path, (0, 0))
+                        fallback_by_file[rel_path] = (max(prev_hit, hit), max(prev_found, found))
+        elif tag == "line" and current_file:
+            num_raw = elem.attrib.get("number")
+            hits_raw = elem.attrib.get("hits")
+            if num_raw is not None and hits_raw is not None:
                 try:
-                    found = max(0, int(valid_raw))
-                    hit = max(0, min(found, int(covered_raw)))
+                    lineno = int(num_raw)
+                    hits = int(float(hits_raw))
                 except ValueError:
-                    continue
-                prev_hit, prev_found = fallback_by_file.get(rel_path, (0, 0))
-                fallback_by_file[rel_path] = (max(prev_hit, hit), max(prev_found, found))
+                    lineno = -1
+                    hits = -1
+                if lineno >= 0:
+                    existing = da_by_file.setdefault(current_file, {})
+                    existing[lineno] = max(existing.get(lineno, 0), max(0, hits))
+
+        children = list(elem)
+        for child in reversed(children):
+            stack.append((child, next_file, depth + 1))
 
     merged: dict[str, tuple[int, int]] = dict(fallback_by_file)
     for rel_path, line_hits in da_by_file.items():

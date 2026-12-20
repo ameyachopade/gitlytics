@@ -70,7 +70,12 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--head-ref", help="Revision to inspect (default: HEAD).")
     gate.add_argument("--files", nargs="+", help="Explicit repository-relative target paths.")
     gate.add_argument("--staged", action="store_true", help="Compare the index with HEAD.")
-    gate.add_argument("--mode", choices=("advisory", "blocking"), default="advisory")
+    gate.add_argument(
+        "--mode",
+        choices=("advisory", "blocking"),
+        default=None,
+        help="Gate mode override (defaults to code_guard.pr_gate.mode in .gitlytics.yml, else advisory).",
+    )
     gate.add_argument("--sarif-out", metavar="PATH", help="Write SARIF 2.1.0 findings.")
     gate.add_argument("--step-summary", metavar="PATH", help="Append Markdown diagnostics.")
     gate.add_argument("--json", dest="as_json", action="store_true", help="Print risk as JSON.")

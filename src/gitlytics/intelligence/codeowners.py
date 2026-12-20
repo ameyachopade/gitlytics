@@ -205,36 +205,86 @@ def parse_codeowners(content: str) -> tuple[list[CodeownerRule], list[dict[str, 
     return rules, warnings
 
 
-def _translate_segment(segment: str) -> str:
-    parts: list[str] = []
-    for ch in segment:
-        if ch == "*":
-            parts.append("[^/]*")
-        elif ch == "?":
-            parts.append("[^/]")
+_MAX_CODEOWNER_PATTERN_LEN = 512
+
+
+def _segment_matches(pattern_seg: str, path_seg: str) -> bool:
+    """Linear-time two-pointer wildcard matcher supporting '*' and '?' without backtracking."""
+    p_idx = 0
+    s_idx = 0
+    star_idx = -1
+    match_idx = 0
+    p_len = len(pattern_seg)
+    s_len = len(path_seg)
+
+    while s_idx < s_len:
+        if p_idx < p_len and (pattern_seg[p_idx] == "?" or pattern_seg[p_idx] == path_seg[s_idx]):
+            p_idx += 1
+            s_idx += 1
+        elif p_idx < p_len and pattern_seg[p_idx] == "*":
+            while p_idx < p_len and pattern_seg[p_idx] == "*":
+                p_idx += 1
+            star_idx = p_idx - 1
+            match_idx = s_idx
+        elif star_idx != -1:
+            p_idx = star_idx + 1
+            match_idx += 1
+            s_idx = match_idx
         else:
-            parts.append(re.escape(ch))
-    return "".join(parts)
+            return False
+
+    while p_idx < p_len and pattern_seg[p_idx] == "*":
+        p_idx += 1
+    return p_idx == p_len
+
+
+def _match_segments_dp(pat_segs: tuple[str, ...], path_segs: tuple[str, ...], *, exact_end: bool) -> bool:
+    """Iterative DP glob matcher over POSIX path segments supporting '**' without regex backtracking."""
+    m = len(pat_segs)
+    n = len(path_segs)
+    # dp[j] indicates whether pat_segs[:i] matches path_segs[:j].
+    dp = [False] * (n + 1)
+    dp[0] = True
+
+    for i in range(m):
+        pat = pat_segs[i]
+        next_dp = [False] * (n + 1)
+        if pat == "**":
+            running = False
+            for j in range(n + 1):
+                running = running or dp[j]
+                next_dp[j] = running
+        else:
+            for j in range(1, n + 1):
+                if dp[j - 1] and _segment_matches(pat, path_segs[j - 1]):
+                    next_dp[j] = True
+        dp = next_dp
+
+    if exact_end:
+        return dp[n]
+    return any(dp[1:])
 
 
 @lru_cache(maxsize=512)
-def _compile_codeowner_pattern(pattern: str) -> re.Pattern[str]:
-    """Compile a single GitHub CODEOWNERS glob pattern into an exact POSIX regex."""
+def _parse_codeowner_pattern_spec(
+    pattern: str,
+) -> tuple[bool, bool, bool, tuple[str, ...]] | None:
+    """Pre-parse a CODEOWNERS pattern into (anchored, dir_only, last_is_wildcard, segments)."""
     pat = (pattern or "").strip()
-    if not pat:
-        return re.compile(r"(?!)")
+    if not pat or len(pat) > _MAX_CODEOWNER_PATTERN_LEN:
+        return None
 
     dir_only = pat.endswith("/")
     core = pat.rstrip("/")
     if not core:
-        return re.compile(r"(?!)")
+        return None
 
     # GitHub CODEOWNERS anchors patterns containing any leading or interior slash.
     anchored = core.startswith("/") or ("/" in core)
     core = core.lstrip("/")
     raw_segments = [seg for seg in core.split("/") if seg]
     if not raw_segments:
-        return re.compile(r"(?!)")
+        return None
 
     segments: list[str] = []
     for seg in raw_segments:
@@ -242,34 +292,43 @@ def _compile_codeowner_pattern(pattern: str) -> re.Pattern[str]:
             continue
         segments.append(seg)
 
-    if segments == ["**"]:
-        return re.compile(r"^.+$")
+    last_is_wildcard = ("*" in segments[-1]) or ("?" in segments[-1])
+    return anchored, dir_only, last_is_wildcard, tuple(segments)
 
-    pieces: list[str] = []
-    for idx, seg in enumerate(segments):
-        if seg == "**":
-            if idx == 0:
-                pieces.append("(?:.+/)?")
-            elif idx == len(segments) - 1:
-                pieces.append("/.+")
-            else:
-                pieces.append("(?:/|/.+/)")
+
+def _codeowner_pattern_matches(pattern: str, normalized_path: str) -> bool:
+    spec = _parse_codeowner_pattern_spec(pattern)
+    if spec is None or not normalized_path:
+        return False
+
+    anchored, dir_only, last_is_wildcard, segments = spec
+    if segments == ("**",):
+        return True
+
+    path_segs = tuple(seg for seg in normalized_path.split("/") if seg)
+    if not path_segs:
+        return False
+
+    start_indices = (0,) if anchored else range(len(path_segs))
+    for start in start_indices:
+        sub_path = path_segs[start:]
+        if dir_only:
+            # Directory-only rule must match a proper directory prefix (at least 1 file segment after it).
+            if len(sub_path) < 2:
+                continue
+            if _match_segments_dp(segments, sub_path[:-1], exact_end=False):
+                return True
+        elif segments[-1] == "**":
+            if _match_segments_dp(segments, sub_path, exact_end=True):
+                return True
+        elif last_is_wildcard:
+            if _match_segments_dp(segments, sub_path, exact_end=True):
+                return True
         else:
-            if idx > 0 and segments[idx - 1] != "**":
-                pieces.append("/")
-            pieces.append(_translate_segment(seg))
-
-    prefix = "^" if anchored else "(?:^|.*/)"
-    if dir_only:
-        suffix = "/.+$"
-    elif segments[-1] == "**":
-        suffix = "$"
-    elif "*" in segments[-1] or "?" in segments[-1]:
-        suffix = "$"
-    else:
-        suffix = "(?:/.*)?$"
-
-    return re.compile(prefix + "".join(pieces) + suffix)
+            # Plain file or directory pattern matches the exact path or any descendant under it.
+            if _match_segments_dp(segments, sub_path, exact_end=False):
+                return True
+    return False
 
 
 def resolve_codeowners_for_path(
@@ -283,7 +342,7 @@ def resolve_codeowners_for_path(
 
     resolved: tuple[str, ...] = ()
     for rule in rules:
-        if _compile_codeowner_pattern(rule.pattern).match(normalized):
+        if _codeowner_pattern_matches(rule.pattern, normalized):
             resolved = tuple(rule.owners)
     return resolved
 

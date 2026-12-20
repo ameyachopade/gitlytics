@@ -697,51 +697,63 @@ def _finding_attr(item: EngineeringFinding | Mapping[str, Any], key: str, defaul
     return item.get(key, default)
 
 
+def _sanitize_prompt_identifier(raw: str, *, max_len: int = 120) -> str:
+    """Strip control characters and wrap untrusted repo/file identifiers as data-only text."""
+    cleaned = "".join(ch if ch.isprintable() and ch not in "\r\n\t`" else " " for ch in str(raw or ""))
+    collapsed = " ".join(cleaned.split())
+    if len(collapsed) > max_len:
+        collapsed = collapsed[: max_len - 3].rstrip() + "..."
+    return f"`{collapsed}`" if collapsed else "`unknown`"
+
+
 def _default_fix_and_prompt(
     kind: str,
     repo_name: str,
     files: list[str],
     title: str,
 ) -> tuple[str, str]:
-    file_hint = ", ".join(files[:3]) if files else "the affected modules"
+    safe_repo = _sanitize_prompt_identifier(repo_name, max_len=100)
+    safe_files = [_sanitize_prompt_identifier(f, max_len=120) for f in files[:3] if str(f or "").strip()]
+    file_hint = ", ".join(safe_files) if safe_files else "the affected modules"
+    safe_title = _sanitize_prompt_identifier(title, max_len=140)
     if kind == "churn_hotspot":
         return (
             f"Split high-churn responsibilities in {file_hint} into smaller modules and add regression tests.",
-            f"Inspect {file_hint} in {repo_name}. Identify why it changes frequently, extract cohesive helpers, and add targeted unit tests.",
+            f"Inspect {file_hint} in {safe_repo}. Identify why it changes frequently, extract cohesive helpers, and add targeted unit tests.",
         )
     if kind == "temporal_coupling":
         return (
             f"Decouple co-changing files ({file_hint}) behind a shared interface or co-locate shared contracts.",
-            f"Review coupled files {file_hint} in {repo_name} and propose a refactor that reduces implicit cross-file edits.",
+            f"Review coupled files {file_hint} in {safe_repo} and propose a refactor that reduces implicit cross-file edits.",
         )
     if kind == "ci_failure":
         return (
             "Inspect the latest failing workflow logs on the default branch and stabilize the failing job before merging new work.",
-            f"Check the failing CI workflow in {repo_name}, reproduce the failure locally, fix the root cause, and re-run the test suite.",
+            f"Check the failing CI workflow in {safe_repo}, reproduce the failure locally, fix the root cause, and re-run the test suite.",
         )
     if kind == "knowledge_island":
         return (
             f"Broaden ownership of {file_hint} via rotating reviews, pair sessions, and brief module README notes.",
-            f"Document the architecture and invariants of {file_hint} in {repo_name} and add tests covering its critical paths.",
+            f"Document the architecture and invariants of {file_hint} in {safe_repo} and add tests covering its critical paths.",
         )
     if kind == "knowledge_loss":
         return (
             f"Assign an active owner and add characterization tests for {file_hint} before making behavioral edits.",
-            f"Write characterization tests for {file_hint} in {repo_name} to lock current behavior before refactoring.",
+            f"Write characterization tests for {file_hint} in {safe_repo} to lock current behavior before refactoring.",
         )
     if kind == "bus_factor":
         return (
             "Distribute code reviews across active contributors and document release/onboarding workflows.",
-            f"Review maintainer onboarding docs in {repo_name} and add clear local setup and contribution instructions.",
+            f"Review maintainer onboarding docs in {safe_repo} and add clear local setup and contribution instructions.",
         )
     if kind == "oss_readiness":
         return (
             "Add missing community health or workflow security controls (least-privilege permissions, pinned Actions, SECURITY.md).",
-            f"Audit OSS readiness gaps in {repo_name} and harden workflow permissions and pinned action SHAs.",
+            f"Audit OSS readiness gaps in {safe_repo} and harden workflow permissions and pinned action SHAs.",
         )
     return (
-        f"Address '{title}' in {file_hint} and verify with automated tests.",
-        f"Investigate '{title}' in {repo_name} ({file_hint}), implement a minimal verified fix, and run the test suite.",
+        f"Address {safe_title} in {file_hint} and verify with automated tests.",
+        f"Investigate {safe_title} in {safe_repo} ({file_hint}), implement a minimal verified fix, and run the test suite.",
     )
 
 

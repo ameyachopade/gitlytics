@@ -134,8 +134,8 @@ def _resolve_repo_root(repo_path: str | Path, allowed_root: Path | None) -> Path
     if not candidate.exists() or not candidate.is_dir():
         raise ValueError(f"Directory does not exist: {candidate}")
 
-    # Re-verify containment on the resolved Git toplevel so a subdirectory inside
-    # a larger parent repository cannot escape allowed_root.
+    # Re-verify containment on the resolved Git toplevel, git-dir, and git-common-dir
+    # so a subdirectory or .git pointer file cannot escape allowed_root.
     toplevel_raw = _run_git(candidate, ["rev-parse", "--show-toplevel"]).strip()
     toplevel = Path(toplevel_raw).resolve()
     if root_resolved is not None:
@@ -143,6 +143,13 @@ def _resolve_repo_root(repo_path: str | Path, allowed_root: Path | None) -> Path
             raise ValueError(
                 "Resolved Git repository root is outside the allowed local workspace directory."
             )
+        for git_flag in ("--git-dir", "--git-common-dir"):
+            raw_dir = _run_git(candidate, ["rev-parse", "--path-format=absolute", git_flag]).strip()
+            resolved_dir = Path(raw_dir).resolve()
+            if resolved_dir != root_resolved and not resolved_dir.is_relative_to(root_resolved):
+                raise ValueError(
+                    "Resolved Git metadata directory is outside the allowed local workspace directory."
+                )
     return toplevel
 
 
@@ -276,6 +283,13 @@ def analyze_local_repo(
     except (ValueError, RuntimeError):
         is_shallow = False
 
+    import secrets
+
+    nonce = secrets.token_hex(16)
+    commit_marker = f"{_COMMIT_MARKER}{nonce}---"
+    body_marker = f"{_BODY_MARKER}{nonce}---"
+    files_marker = f"{_FILES_MARKER}{nonce}---"
+
     log_output = ""
     if _has_head_commit(toplevel):
         log_output = _run_git(
@@ -287,7 +301,7 @@ def analyze_local_repo(
                 f"--since={safe_days}.days.ago",
                 f"--max-count={_MAX_COMMITS_SCANNED}",
                 "--no-merges",
-                f"--format={_COMMIT_MARKER}%n%H%x09%aN%x09%aE%x09%aI%x09%s%n{_BODY_MARKER}%n%b%n{_FILES_MARKER}",
+                f"--format={commit_marker}%n%H%x09%aN%x09%aE%x09%aI%x09%s%n{body_marker}%n%b%n{files_marker}",
                 "--numstat",
             ],
         )
@@ -304,13 +318,13 @@ def analyze_local_repo(
     }
     latest_commit_dt: datetime | None = None
 
-    blocks = log_output.split(_COMMIT_MARKER)
+    blocks = log_output.split(commit_marker)
     for block in blocks[1:]:
-        body_split = block.split(_BODY_MARKER, 1)
+        body_split = block.split(body_marker, 1)
         if len(body_split) != 2:
             continue
         header_section, rest = body_split
-        files_split = rest.split(_FILES_MARKER, 1)
+        files_split = rest.split(files_marker, 1)
         body_text = files_split[0].strip() if len(files_split) == 2 else ""
         files_section = files_split[1] if len(files_split) == 2 else ""
 

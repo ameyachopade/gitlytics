@@ -69,8 +69,9 @@ def _resolve_git_config_file(start_dir: Path) -> Optional[Path]:
                 return None
             if text.lower().startswith("gitdir:"):
                 raw_target = text.split(":", 1)[1].strip()
-                # Reject Windows UNC / network paths and control characters.
-                if not raw_target or raw_target.startswith(("\\\\", "//")) or "\x00" in raw_target:
+                # Reject Windows UNC / network paths (including mixed-slash forms) and control chars.
+                normalized_target = raw_target.replace("\\", "/")
+                if not raw_target or normalized_target.startswith("//") or "\x00" in raw_target:
                     return None
                 target = Path(raw_target)
                 if not target.is_absolute():

@@ -15,14 +15,25 @@ from .models import RepoRule, RiskGateResult, RiskLevel, SeverityLevel, Temporal
 _MAX_RULES_FILE_BYTES = 64 * 1024
 _MAX_RULES_COUNT = 100
 _MAX_GLOB_PATTERN_LEN = 256
+_MAX_AUTOFIX_LABEL_LEN = 128
 _VALID_SEVERITIES: frozenset[str] = frozenset({"critical", "high", "medium", "low", "info"})
+_VALID_GATE_MODES: frozenset[str] = frozenset({"advisory", "blocking"})
+_VALID_REMEDIATION_MODES: frozenset[str] = frozenset({"advisory", "approve-commit", "auto-fix"})
 
 
 def _normalize_rel_path(path: str) -> str:
+    import posixpath
+
     cleaned = (path or "").replace("\\", "/").strip()
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned.lstrip("/")
+    if not cleaned:
+        return ""
+    norm = posixpath.normpath(cleaned)
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    if norm in ("", ".") or norm == ".." or norm.startswith("../"):
+        return ""
+    return norm
 
 
 def _unquote_yaml_scalar(raw: str) -> str:
@@ -78,13 +89,63 @@ def _unquote_yaml_scalar(raw: str) -> str:
     return val
 
 
-def _parse_bool_scalar(raw: str, default: bool = True) -> bool:
+def _parse_optional_bool_scalar(raw: str) -> bool | None:
     lower = raw.strip().lower()
     if lower in ("true", "yes", "on", "1"):
         return True
     if lower in ("false", "no", "off", "0"):
         return False
-    return default
+    return None
+
+
+def _parse_bool_scalar(raw: str, default: bool = True) -> bool:
+    parsed = _parse_optional_bool_scalar(raw)
+    return default if parsed is None else parsed
+
+
+def _parse_int_scalar(raw: str) -> int | None:
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() in ("true", "false"):
+        return None
+    try:
+        value = int(cleaned)
+    except ValueError:
+        return None
+    return max(0, min(100, value))
+
+
+def _apply_pr_gate_entry(target: dict[str, Any], key: str, value: str) -> None:
+    if key in ("enabled", "ai_reviewer"):
+        parsed_bool = _parse_optional_bool_scalar(value)
+        if parsed_bool is not None:
+            target[key] = parsed_bool
+    elif key == "mode":
+        lowered = value.strip().lower()
+        if lowered in _VALID_GATE_MODES:
+            target[key] = lowered
+    elif key == "remediation":
+        lowered = value.strip().lower()
+        if lowered in _VALID_REMEDIATION_MODES:
+            target[key] = lowered
+    elif key == "autofix_label":
+        label = value.strip()
+        if label and len(label) <= _MAX_AUTOFIX_LABEL_LEN:
+            target[key] = label
+    elif key == "comment_threshold":
+        lowered = value.strip().lower()
+        if lowered in _VALID_SEVERITIES:
+            target[key] = lowered
+
+
+def _apply_code_guard_rules_entry(target: dict[str, Any], key: str, value: str) -> None:
+    if key in ("block_new_cycles", "require_codeowners_on_hotspots"):
+        parsed_bool = _parse_optional_bool_scalar(value)
+        if parsed_bool is not None:
+            target[key] = parsed_bool
+    elif key == "min_coupling_pct":
+        parsed_int = _parse_int_scalar(value)
+        if parsed_int is not None:
+            target[key] = parsed_int
 
 
 def _strip_unquoted_comment(raw: str) -> str:
@@ -220,19 +281,25 @@ def parse_repo_config(text: str) -> dict[str, Any]:
     """Safely parse `.gitlytics.yml` / `.gitlytics.yaml` policy text using stdlib only.
 
     Supports:
-    - `rules:` list of path-scoped mappings (`id`, `pattern`, `severity`, `message`, `title`, `enabled`)
-    - `deny_new_cycles: true|false` (opt-in cycle regression guard)
+    - Canonical nested `code_guard:` (`ast_enabled`, `pr_gate`, `rules`)
+    - Legacy top-level `rules:` list of path-scoped mappings
+    - `deny_new_cycles: true|false` (falls back to `code_guard.rules.block_new_cycles`)
     - `forbidden_imports:` block or inline list of `{from, to}` directed import boundaries
 
     Never invokes PyYAML or `eval`.
     """
     raw_rule_items: list[dict[str, str]] = []
     raw_forbidden_items: list[dict[str, str]] = []
-    deny_new_cycles = False
+    top_level_deny_new_cycles: bool | None = None
+    cg_ast_enabled: bool | None = None
+    cg_pr_gate: dict[str, Any] = {}
+    cg_rules: dict[str, Any] = {}
 
     section: str | None = None
     section_indent = -1
     current_item: dict[str, str] | None = None
+    cg_sub: str | None = None
+    cg_sub_indent = -1
 
     def flush_item() -> None:
         nonlocal current_item
@@ -250,13 +317,22 @@ def parse_repo_config(text: str) -> dict[str, Any]:
             continue
         indent = len(raw_line) - len(raw_line.lstrip(" "))
 
-        if section is not None and indent <= section_indent and not stripped.startswith("-"):
-            flush_item()
-            section = None
-            section_indent = -1
+        if section is not None:
+            should_exit = (
+                indent <= section_indent
+                if section in ("code_guard", "_ignored")
+                else (indent <= section_indent and not stripped.startswith("-"))
+            )
+            if should_exit:
+                flush_item()
+                section = None
+                section_indent = -1
+                cg_sub = None
+                cg_sub_indent = -1
 
         if section is None:
-            if ":" not in stripped:
+            # Ignore stray indented lines so nested unknown keys cannot leak to top level.
+            if indent > 0 or ":" not in stripped:
                 continue
             key_raw, _, val_raw = stripped.partition(":")
             key = key_raw.strip().lower()
@@ -268,13 +344,70 @@ def parse_repo_config(text: str) -> dict[str, Any]:
                     section = "rules"
                     section_indent = indent
             elif key == "deny_new_cycles":
-                deny_new_cycles = _parse_bool_scalar(_unquote_yaml_scalar(val_raw), default=False)
+                top_level_deny_new_cycles = _parse_bool_scalar(
+                    _unquote_yaml_scalar(val_raw),
+                    default=False,
+                )
             elif key == "forbidden_imports":
                 if val_clean.startswith("["):
                     raw_forbidden_items.extend(_parse_inline_list_of_mappings(val_clean))
                 elif not val_clean:
                     section = "forbidden_imports"
                     section_indent = indent
+            elif key == "code_guard":
+                if val_clean.startswith("{"):
+                    inline_cg = _parse_inline_mapping(val_clean)
+                    if "ast_enabled" in inline_cg:
+                        parsed_bool = _parse_optional_bool_scalar(inline_cg["ast_enabled"])
+                        if parsed_bool is not None:
+                            cg_ast_enabled = parsed_bool
+                elif not val_clean:
+                    section = "code_guard"
+                    section_indent = indent
+            elif not val_clean:
+                section = "_ignored"
+                section_indent = indent
+            continue
+
+        if section == "_ignored":
+            continue
+
+        if section == "code_guard":
+            if cg_sub is not None and indent <= cg_sub_indent:
+                cg_sub = None
+                cg_sub_indent = -1
+            # Guard against accidental list entries inside dict-shaped code_guard blocks.
+            if stripped.startswith("-") or ":" not in stripped:
+                continue
+            k_raw, _, v_raw = stripped.partition(":")
+            sub_key = k_raw.strip().lower()
+            sub_clean = _strip_unquoted_comment(v_raw).strip()
+            if cg_sub is None:
+                if sub_key == "ast_enabled":
+                    parsed_bool = _parse_optional_bool_scalar(_unquote_yaml_scalar(v_raw))
+                    if parsed_bool is not None:
+                        cg_ast_enabled = parsed_bool
+                elif sub_key == "pr_gate":
+                    if sub_clean.startswith("{"):
+                        for ek, ev in _parse_inline_mapping(sub_clean).items():
+                            _apply_pr_gate_entry(cg_pr_gate, ek, ev)
+                    elif not sub_clean:
+                        cg_sub = "pr_gate"
+                        cg_sub_indent = indent
+                elif sub_key == "rules":
+                    if sub_clean.startswith("{"):
+                        for ek, ev in _parse_inline_mapping(sub_clean).items():
+                            _apply_code_guard_rules_entry(cg_rules, ek, ev)
+                    elif not sub_clean:
+                        cg_sub = "rules"
+                        cg_sub_indent = indent
+                elif not sub_clean:
+                    cg_sub = "_ignored"
+                    cg_sub_indent = indent
+            elif cg_sub == "pr_gate":
+                _apply_pr_gate_entry(cg_pr_gate, sub_key, _unquote_yaml_scalar(v_raw))
+            elif cg_sub == "rules":
+                _apply_code_guard_rules_entry(cg_rules, sub_key, _unquote_yaml_scalar(v_raw))
             continue
 
         if stripped.startswith("- ") or stripped == "-":
@@ -292,6 +425,21 @@ def parse_repo_config(text: str) -> dict[str, Any]:
             current_item[k.strip().lower()] = _unquote_yaml_scalar(v)
 
     flush_item()
+
+    if top_level_deny_new_cycles is not None:
+        deny_new_cycles = top_level_deny_new_cycles
+    elif "block_new_cycles" in cg_rules:
+        deny_new_cycles = bool(cg_rules["block_new_cycles"])
+    else:
+        deny_new_cycles = False
+
+    code_guard: dict[str, Any] = {}
+    if cg_ast_enabled is not None:
+        code_guard["ast_enabled"] = cg_ast_enabled
+    if cg_pr_gate:
+        code_guard["pr_gate"] = cg_pr_gate
+    if cg_rules:
+        code_guard["rules"] = cg_rules
 
     rules: list[RepoRule] = []
     for idx, item in enumerate(raw_rule_items[:_MAX_RULES_COUNT], start=1):
@@ -340,6 +488,7 @@ def parse_repo_config(text: str) -> dict[str, Any]:
         "repo_rules": rules,
         "deny_new_cycles": deny_new_cycles,
         "forbidden_imports": forbidden_imports,
+        "code_guard": code_guard,
     }
 
 
@@ -349,6 +498,7 @@ def load_local_repo_config(repo_dir: Path | str) -> dict[str, Any]:
         "repo_rules": [],
         "deny_new_cycles": False,
         "forbidden_imports": [],
+        "code_guard": {},
     }
     base = Path(repo_dir)
     if not base.exists() or not base.is_dir():
@@ -538,6 +688,7 @@ def evaluate_change_risk(
     baseline_import_edges: Sequence[Mapping[str, str]] | None = None,
     deny_new_cycles: bool = False,
     forbidden_imports: Sequence[Mapping[str, Any]] = (),
+    code_guard: Mapping[str, Any] | None = None,
 ) -> RiskGateResult:
     """Evaluate pre-edit / pre-commit behavioral risk for a set of target files."""
     normalized_targets: list[str] = []

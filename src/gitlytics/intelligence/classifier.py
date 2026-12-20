@@ -235,10 +235,10 @@ _TEST_FILENAME_RE = re.compile(
 )
 
 _COAUTHOR_RE = re.compile(
-    r"^\s*co-authored-by:\s*(?P<raw>.+?)\s*$",
+    r"^[ \t]*co-authored-by:[ \t]*(?P<raw>[^\r\n]+)$",
     re.IGNORECASE | re.MULTILINE,
 )
-_NAME_EMAIL_RE = re.compile(r"^(?P<name>.*?)\s*<(?P<email>[^>]+)>\s*$")
+_NAME_EMAIL_RE = re.compile(r"^(?P<name>[^<]*)<(?P<email>[^>]+)>[ \t]*$")
 
 _BOT_TOKENS = (
     "dependabot",

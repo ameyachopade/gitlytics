@@ -25,23 +25,23 @@ _MAX_DIFF_FILES = 2000
 _SYMBOL_EXTS = frozenset({".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
 
 _JS_EXPORT_FUNC_RE = re.compile(
-    r"^\s*export\s+(?:default\s+)?(?:async\s+)?function\s*\*?\s*"
-    r"(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>\s*)?\((?P<params>[^)]*)\)",
+    r"^[ \t]*export[ \t]+(?:default[ \t]+)?(?:async[ \t]+)?function[ \t]*\*?[ \t]*"
+    r"(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)[ \t]*(?:<[^>\n]{1,200}>[ \t]*)?\((?P<params>[^)]{0,1000})\)",
     re.MULTILINE,
 )
 _JS_EXPORT_CLASS_RE = re.compile(
-    r"^\s*export\s+(?:default\s+)?(?:abstract\s+)?class\s+"
-    r"(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)(?P<header>[^\n{]*)",
+    r"^[ \t]*export[ \t]+(?:default[ \t]+)?(?:abstract[ \t]+)?class[ \t]+"
+    r"(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)(?P<header>[^\n{]{0,400})",
     re.MULTILINE,
 )
 _JS_EXPORT_TYPE_RE = re.compile(
-    r"^\s*export\s+(?P<kind>type|interface|enum)\s+"
-    r"(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)(?P<header>[^\n{=]*)",
+    r"^[ \t]*export[ \t]+(?P<kind>type|interface|enum)[ \t]+"
+    r"(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)(?P<header>[^\n{=]{0,400})",
     re.MULTILINE,
 )
 _JS_EXPORT_ARROW_RE = re.compile(
-    r"^\s*export\s+(?:const|let|var)\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)"
-    r"(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s+)?\((?P<params>[^)]*)\)\s*(?::\s*[^=]+)?=>",
+    r"^[ \t]*export[ \t]+(?:const|let|var)[ \t]+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)"
+    r"(?:[ \t]*:[ \t]*[^=\n]{1,200}|[ \t]*)=[ \t]*(?:async[ \t]+)?\((?P<params>[^)]{0,1000})\)[ \t]*(?::[ \t]*[^=\n]{1,200})?=>",
     re.MULTILINE,
 )
 
@@ -195,8 +195,29 @@ def _extract_python_symbols(source: str) -> list[dict[str, str]]:
     return symbols
 
 
+def _strip_block_comments_linear(text: str) -> str:
+    """Strip /* ... */ comments in strict O(n) time without regex backtracking."""
+    if "/*" not in text or "*/" not in text:
+        return text
+    out: list[str] = []
+    idx = 0
+    length = len(text)
+    while idx < length:
+        start = text.find("/*", idx)
+        if start == -1:
+            out.append(text[idx:])
+            break
+        out.append(text[idx:start])
+        end = text.find("*/", start + 2)
+        if end == -1:
+            out.append(text[start:])
+            break
+        idx = end + 2
+    return "".join(out)
+
+
 def _normalize_js_params(raw_params: str) -> str:
-    cleaned = re.sub(r"/\*.*?\*/", "", raw_params, flags=re.DOTALL)
+    cleaned = _strip_block_comments_linear(raw_params)
     cleaned = re.sub(r"//[^\n]*", "", cleaned)
     parts = [re.sub(r"\s+", " ", part).strip() for part in cleaned.split(",") if part.strip()]
     return ",".join(parts)
@@ -269,6 +290,8 @@ def _extract_js_ts_symbols(source: str) -> list[dict[str, str]]:
 
 def extract_exported_symbols(rel_path: str, source: str) -> list[dict[str, str]]:
     """Extract public exported symbols from a Python or JS/TS source file."""
+    if not source or len(source.encode("utf-8", errors="ignore")) > _MAX_SOURCE_BYTES:
+        return []
     ext = posixpath.splitext(_normalize_path(rel_path))[1].lower()
     if ext == ".py":
         return _extract_python_symbols(source)

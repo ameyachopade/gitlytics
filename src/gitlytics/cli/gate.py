@@ -42,8 +42,8 @@ _SKIP_DIRS = frozenset({
     ".pytest_cache",
 })
 _JS_IMPORT_RE = re.compile(
-    r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](?P<imp>\.[^'"]+)['"]"""
-    r"""|require\(\s*['"](?P<req>\.[^'"]+)['"]\s*\)"""
+    r"""(?:import|export)\s+(?:[^'"\r\n;]{0,256}?\s+from\s+)?['"](?P<imp>\.[^'"\r\n]+)['"]"""
+    r"""|require\(\s*['"](?P<req>\.[^'"\r\n]+)['"]\s*\)"""
 )
 _JS_RESOLVE_EXTS = (
     "",
@@ -513,11 +513,38 @@ def render_gate_markdown(risk_payload: Mapping[str, Any], *, mode: str = "adviso
     return "\n".join(lines) + "\n"
 
 
-def _append_step_summary(path: str, markdown: str) -> None:
-    target = Path(path)
+def _assert_no_symlink_components(target: Path, label: str, original_path: str) -> None:
+    """Reject symlinks on the target leaf or any existing parent directory component."""
     if target.is_symlink():
-        raise ValueError(f"Refusing to write step summary through symlink: {path}")
+        raise ValueError(f"Refusing to write {label} through symlink: {original_path}")
+    # Inspect relative prefix components when target is relative, or all existing parents.
+    check_path = target if target.is_absolute() else (Path.cwd() / target)
+    cur = check_path.parent
+    checked: set[Path] = set()
+    while cur not in checked:
+        checked.add(cur)
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to write {label} through symlinked directory: {original_path}")
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+
+def _open_nofollow(target: Path, flags: int):
+    import os
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(target), flags | nofollow, 0o644)
+    return os.fdopen(fd, "a" if (flags & os.O_APPEND) else "w", encoding="utf-8")
+
+
+def _append_step_summary(path: str, markdown: str) -> None:
+    import os
+
+    target = Path(path)
+    _assert_no_symlink_components(target, "step summary", path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    _assert_no_symlink_components(target, "step summary", path)
     needs_leading_newline = False
     if target.exists():
         try:
@@ -526,19 +553,22 @@ def _append_step_summary(path: str, markdown: str) -> None:
                 needs_leading_newline = True
         except OSError:
             pass
-    with target.open("a", encoding="utf-8") as handle:
+    with _open_nofollow(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND) as handle:
         if needs_leading_newline:
             handle.write("\n")
         handle.write(markdown)
 
 
 def _write_sarif(path: str, risk_payload: Mapping[str, Any]) -> None:
+    import os
+
     report = build_sarif_report(risk_payload, tool_version=__version__)
     target = Path(path)
-    if target.is_symlink():
-        raise ValueError(f"Refusing to write SARIF report through symlink: {path}")
+    _assert_no_symlink_components(target, "SARIF report", path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    _assert_no_symlink_components(target, "SARIF report", path)
+    with _open_nofollow(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC) as handle:
+        handle.write(json.dumps(report, indent=2) + "\n")
 
 
 def execute_gate(
@@ -548,12 +578,12 @@ def execute_gate(
     head_ref: str | None = None,
     files: Sequence[str] | None = None,
     staged: bool = False,
-    mode: str = "advisory",
+    mode: str | None = None,
     sarif_out: str | None = None,
     step_summary: str | None = None,
 ) -> tuple[int, dict[str, Any], str]:
     """Run local behavioral, rule, and static-import change risk evaluation."""
-    if mode not in ("advisory", "blocking"):
+    if mode is not None and mode not in ("advisory", "blocking"):
         raise ValueError(f"Unsupported gate mode: {mode!r}.")
     if staged and head_ref:
         raise ValueError("Cannot combine --staged with --head-ref.")
@@ -694,21 +724,28 @@ def execute_gate(
         deny_new_cycles=bool(config["deny_new_cycles"]),
         forbidden_imports=config["forbidden_imports"],
     )
+    code_guard = config.get("code_guard") if isinstance(config.get("code_guard"), Mapping) else {}
+    pr_gate = code_guard.get("pr_gate") if isinstance(code_guard.get("pr_gate"), Mapping) else {}
+    configured_mode = pr_gate.get("mode") if pr_gate.get("mode") in ("advisory", "blocking") else None
+    effective_mode = mode if mode is not None else (configured_mode or "advisory")
+
     risk_payload = {
         "repo_name": report["repo_name"],
         "branch": report["branch"],
-        "mode": mode,
+        "mode": effective_mode,
         **risk_result.to_dict(),
     }
+    if code_guard:
+        risk_payload["code_guard"] = dict(code_guard)
 
-    markdown = render_gate_markdown(risk_payload, mode=mode)
+    markdown = render_gate_markdown(risk_payload, mode=effective_mode)
     if sarif_out:
         _write_sarif(sarif_out, risk_payload)
     summary_target = step_summary or os.environ.get("GITHUB_STEP_SUMMARY") or None
     if summary_target:
         _append_step_summary(summary_target, markdown)
 
-    exit_code = 1 if (mode == "blocking" and should_block(risk_payload)) else 0
+    exit_code = 1 if (effective_mode == "blocking" and should_block(risk_payload)) else 0
     return exit_code, risk_payload, markdown
 
 
@@ -719,7 +756,7 @@ def run_gate(args) -> int:
         head_ref=getattr(args, "head_ref", None),
         files=getattr(args, "files", None),
         staged=bool(getattr(args, "staged", False)),
-        mode=getattr(args, "mode", "advisory") or "advisory",
+        mode=getattr(args, "mode", None),
         sarif_out=getattr(args, "sarif_out", None),
         step_summary=getattr(args, "step_summary", None),
     )
