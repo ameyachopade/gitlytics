@@ -146,9 +146,12 @@ def test_local_analyze_repo_risk_gate_concise_mode_is_compact_with_meta(tmp_path
 
 
 def test_modular_vault_and_widget_tools_expose_meta_and_embeds(tmp_path: Path):
-    (tmp_path / "traffic_2026-11.csv").write_text(
+    from datetime import datetime, timedelta, timezone
+
+    sample_date = datetime.now(timezone.utc).date() - timedelta(days=3)
+    (tmp_path / f"traffic_{sample_date.strftime('%Y-%m')}.csv").write_text(
         "date,repo,views,unique_visitors,clones,unique_cloners\n"
-        "2026-11-20,ameyachopade/gitlytics,120,60,15,10\n",
+        f"{sample_date.isoformat()},ameyachopade/gitlytics,120,60,15,10\n",
         encoding="utf-8",
     )
     vault_data = query_csv_vault(tmp_path, days=30, granularity="summary")

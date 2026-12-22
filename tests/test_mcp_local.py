@@ -64,14 +64,18 @@ def test_analyze_local_repo_description_mentions_evidence():
 
 
 def test_local_query_csv_vault_reads_archived_csv_offline(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
     monkeypatch.delenv("GITLYTICS_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
 
-    csv_file = tmp_path / "traffic_2026-11.csv"
+    d1 = datetime.now(timezone.utc).date() - timedelta(days=3)
+    d2 = datetime.now(timezone.utc).date() - timedelta(days=2)
+    csv_file = tmp_path / f"traffic_{d2.strftime('%Y-%m')}.csv"
     csv_file.write_text(
         "date,repo,views,unique_visitors,clones,unique_cloners\n"
-        "2026-11-20,ameyachopade/gitlytics,100,60,20,15\n"
-        "2026-11-21,ameyachopade/gitlytics,150,90,30,25\n",
+        f"{d1.isoformat()},ameyachopade/gitlytics,100,60,20,15\n"
+        f"{d2.isoformat()},ameyachopade/gitlytics,150,90,30,25\n",
         encoding="utf-8",
     )
     # Non-matching file should be ignored
