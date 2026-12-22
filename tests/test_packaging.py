@@ -24,7 +24,7 @@ def test_classifiers_list_supported_python_versions():
 
 def test_readme_no_longer_claims_python_39():
     readme = (PACKAGE_ROOT / "README.md").read_text(encoding="utf-8")
-    assert "Python-3.11+" in readme
+    assert "Python-3.11+" in readme or "label=Python&value=3.11%2B" in readme
     assert "Python-3.9+" not in readme
     assert 'requires-python = ">=3.9"' not in readme
 

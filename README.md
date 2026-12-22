@@ -281,7 +281,7 @@ Full client configs and tool schemas: **[docs.gitlytics.dev/mcp](https://docs.gi
 
 ## 🎨 Hosted Profile Cards & Widgets
 
-> **Hosted at [`api.gitlytics.dev`](https://api.gitlytics.dev) - not bundled in the pip wheel.** Embed dynamic SVG/PNG cards and badges directly in your GitHub READMEs or explore all combinations in the **[Interactive Embed Studio](https://widgets.gitlytics.dev)**.
+> **Hosted at [`api.gitlytics.dev`](https://api.gitlytics.dev) - not part of the pip package.** Embed dynamic SVG/PNG cards and badges directly in your GitHub READMEs or explore all combinations in the **[Interactive Embed Studio](https://widgets.gitlytics.dev)**.
 
 <table>
   <tr>
