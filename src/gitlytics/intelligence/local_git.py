@@ -10,6 +10,7 @@ working agreements, deterministic recommendations, and coding-agent fix prompts.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from collections import Counter
@@ -121,13 +122,18 @@ def _resolve_repo_root(repo_path: str | Path, allowed_root: Path | None) -> Path
     root_resolved: Path | None = None
     if allowed_root is not None:
         root_resolved = allowed_root.expanduser().resolve()
-        candidate = (
+        candidate_raw = (
             (root_resolved / raw).resolve()
             if not Path(raw).is_absolute()
             else Path(raw).expanduser().resolve()
         )
-        if candidate != root_resolved and not candidate.is_relative_to(root_resolved):
+        # Normalize and verify prefix containment explicitly so path traversal
+        # cannot escape allowed_root on any platform.
+        root_norm = os.path.normpath(str(root_resolved))
+        cand_norm = os.path.normpath(str(candidate_raw))
+        if cand_norm != root_norm and not cand_norm.startswith(root_norm + os.sep):
             raise ValueError("Requested path is outside the allowed local workspace directory.")
+        candidate = Path(cand_norm)
     else:
         candidate = Path(raw).expanduser().resolve()
 

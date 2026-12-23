@@ -212,27 +212,39 @@ _CONFIG_EXTENSIONS = (
     ".plist",
 )
 
-_CONFIG_RE = re.compile(
-    r"^(?:"
-    r"dockerfile(?:\..+)?|"
-    r".+\.dockerfile|"
-    r"requirements[^/]*\.txt|"
-    r"tsconfig[^/]*\.json|"
-    r"\.(?:eslint|prettier|babel)rc.*|"
-    r".+\.config\.(?:js|cjs|mjs|ts)|"
-    r"\.env(?:\..+)?"
-    r")$"
-)
+def _is_config_filename(basename: str) -> bool:
+    """Linear-time matcher for build, linter, and environment config filenames."""
+    if basename == "dockerfile" or (basename.startswith("dockerfile.") and len(basename) > 11):
+        return True
+    if basename.endswith(".dockerfile") and len(basename) > 11:
+        return True
+    if basename.startswith("requirements") and basename.endswith(".txt"):
+        return True
+    if basename.startswith("tsconfig") and basename.endswith(".json"):
+        return True
+    if basename.startswith((".eslintrc", ".prettierrc", ".babelrc")):
+        return True
+    if basename.endswith((".config.js", ".config.cjs", ".config.mjs", ".config.ts")):
+        prefix = basename.rsplit(".config.", 1)[0]
+        if prefix:
+            return True
+    if basename == ".env" or (basename.startswith(".env.") and len(basename) > 5):
+        return True
+    return False
 
-_TEST_FILENAME_RE = re.compile(
-    r"^(?:"
-    r"test_[^/]+\.[^/]+|"
-    r".+_test\.[^/]+|"
-    r".+\.(?:test|spec)\.[^/]+|"
-    r"conftest\.py|"
-    r"tests?\.py"
-    r")$"
-)
+
+def _is_test_filename(basename: str) -> bool:
+    """Linear-time matcher for common test filenames without regex backtracking."""
+    if basename in ("conftest.py", "test.py", "tests.py"):
+        return True
+    if basename.startswith("test_") and "." in basename[6:] and not basename.endswith("."):
+        return True
+    if "_test." in basename and not basename.startswith("_test.") and not basename.endswith("_test."):
+        return True
+    for marker in (".test.", ".spec."):
+        if marker in basename and not basename.startswith(marker) and not basename.endswith(marker):
+            return True
+    return False
 
 _COAUTHOR_RE = re.compile(
     r"^[ \t]*co-authored-by:[ \t]*(?P<raw>[^\r\n]+)$",
@@ -328,11 +340,11 @@ def classify_file_bucket(path: str) -> FileBucket:
         return "config_manifest"
 
     # 3. Test suites and fixtures.
-    if any(segment in _TEST_DIRS for segment in dirs) or _TEST_FILENAME_RE.match(basename):
+    if any(segment in _TEST_DIRS for segment in dirs) or _is_test_filename(basename):
         return "tests"
 
     # 4. Config and package manifests checked before docs for requirements.txt / CMakeLists.txt.
-    if basename in _CONFIG_BASENAMES or _CONFIG_RE.match(basename):
+    if basename in _CONFIG_BASENAMES or _is_config_filename(basename):
         return "config_manifest"
 
     # 5. Documentation files (prefix-matched docs only when extensionless or doc-typed).
