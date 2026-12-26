@@ -59,14 +59,14 @@ def _git_commit(
 
 
 def test_every_local_mcp_tool_declares_input_and_output_schema_without_tokens():
-    assert len(LOCAL_TOOL_DEFINITIONS) == 8
-    assert len(LOCAL_PROMPT_DEFINITIONS) >= 2
-    assert len(LOCAL_TOOL_ALLOWED_ARGS) == 8
+    assert len(LOCAL_TOOL_DEFINITIONS) == 11
+    assert len(LOCAL_PROMPT_DEFINITIONS) >= 4
+    assert len(LOCAL_TOOL_ALLOWED_ARGS) == 11
 
     server = LocalMcpServer()
     resp = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     tools = resp["result"]["tools"]
-    assert len(tools) == 8
+    assert len(tools) == 11
     for tool in tools:
         assert "inputSchema" in tool and tool["inputSchema"]["type"] == "object"
         assert "outputSchema" in tool and tool["outputSchema"]["type"] == "object"

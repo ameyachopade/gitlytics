@@ -10,6 +10,7 @@ from .csv import (
     _parse_date_column,
     normalize_csv_dataframe,
     process_uploaded_csv,
+    read_csv_df,
 )
 from .formatting import print_repo_table
 from .payloads import (
@@ -42,5 +43,6 @@ __all__ = [
     "normalize_field",
     "print_repo_table",
     "process_uploaded_csv",
+    "read_csv_df",
     "read_csv_rows",
 ]

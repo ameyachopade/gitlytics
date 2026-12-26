@@ -265,8 +265,8 @@ def main() -> int:
     event = _load_event_payload()
     pr_number, base_ref, head_ref, is_fork = _extract_event_context(event)
 
-    raw_mode = (os.environ.get("INPUT_MODE") or "advisory").strip().lower()
-    mode = raw_mode if raw_mode in ("advisory", "blocking") else "advisory"
+    raw_mode = (os.environ.get("INPUT_MODE") or "").strip().lower()
+    mode: str | None = raw_mode if raw_mode in ("advisory", "blocking") else None
     upload_sarif = _is_truthy(os.environ.get("INPUT_UPLOAD_SARIF"), default=False)
     want_comment = _is_truthy(os.environ.get("INPUT_POST_COMMENT"), default=True)
     token = (os.environ.get("GITHUB_TOKEN") or "").strip()

@@ -90,6 +90,9 @@ def _cmd_fetch(args, token: str) -> None:
     except (TokenExpiredError, GitHubRateLimitError, GitHubAPIError) as exc:
         _err(f"❌ Error: {exc}")
         sys.exit(1)
+    except ImportError as exc:
+        _err(f"❌ Error: {exc}")
+        sys.exit(1)
     except ValueError as exc:
         _err(f"❌ Error: {exc}")
         sys.exit(2)
@@ -100,6 +103,15 @@ def _cmd_fetch(args, token: str) -> None:
         sys.exit(1)
 
     if not args.print_table and not args.save_file:
+        if isinstance(result, list):
+            print(
+                f"Fetch successful. {len(result)} record(s) returned. "
+                "Use --save-file to save results."
+            )
+            return
+        if isinstance(result, dict):
+            print("Fetch successful. Use --print-table or --save-file to see results.")
+            return
         try:
             import pandas as pd
 
@@ -595,6 +607,16 @@ def main(argv=None) -> None:
         _cmd_report(args)
     elif args.command == "analyze":
         _cmd_analyze(args)
+    elif args.command == "audit":
+        from .audit import run_audit
+
+        try:
+            status = run_audit(args)
+        except (ValueError, RuntimeError, OSError) as exc:
+            _err(f"Audit error: {exc}")
+            sys.exit(2)
+        if status:
+            sys.exit(status)
     elif args.command == "gate":
         from .gate import run_gate
 
@@ -613,7 +635,12 @@ def main(argv=None) -> None:
         from gitlytics.mcp.server import run_stdio_server
 
         try:
-            run_stdio_server(data_dir=args.data_dir, api_base=args.api_base)
+            run_stdio_server(
+                data_dir=args.data_dir,
+                api_base=args.api_base,
+                readonly=bool(getattr(args, "readonly", False)),
+                lockdown=bool(getattr(args, "lockdown", False)),
+            )
         except ValueError as exc:
             _err(f"Error: {exc}")
             sys.exit(2)

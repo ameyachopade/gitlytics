@@ -158,6 +158,7 @@ def test_risk_gate_empty_repo_uses_calibrated_confidence(tmp_path: Path, monkeyp
     empty_repo.mkdir()
     subprocess.run(["git", "init", "-q", str(empty_repo)], check=True)
 
+    monkeypatch.setenv("GITLYTICS_ALLOW_ENV_TOKEN", "1")
     monkeypatch.setenv("GITLYTICS_ANALYZE_ROOT", str(tmp_path))
     resp = TestClient(app).post(
         "/api/local/risk-check",
@@ -294,6 +295,7 @@ def test_cli_analyze_files_and_local_risk_check_api(tmp_path: Path, capsys, monk
     assert cli_payload["matched_rules"][0]["id"] == "auth-rule"
 
     # Test POST /api/local/risk-check enforces allowed_root and returns risk payload
+    monkeypatch.setenv("GITLYTICS_ALLOW_ENV_TOKEN", "1")
     monkeypatch.setenv("GITLYTICS_ANALYZE_ROOT", str(tmp_path))
     client = TestClient(app)
     resp = client.post(

@@ -6,9 +6,9 @@ branding:
 
 inputs:
   mode:
-    description: "Gate mode: advisory (always exits 0) or blocking (exits 1 on high risk or blocking rules)."
+    description: "Optional gate mode override: advisory (always exits 0) or blocking (exits 1 on high risk or blocking rules). Leave empty to inherit code_guard.pr_gate.mode from .gitlytics.yml."
     required: false
-    default: "advisory"
+    default: ""
   base-ref:
     description: "Optional base Git ref or SHA override."
     required: false

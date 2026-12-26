@@ -8,11 +8,96 @@ import os
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from gitlytics.intelligence.local_git import analyze_local_repo, get_staged_files
+from gitlytics.intelligence.local_git import (
+    _resolve_repo_root,
+    analyze_local_repo,
+    get_staged_files,
+)
 from gitlytics.intelligence.risk_gate import evaluate_change_risk, load_local_repo_rules
 from gitlytics.intelligence.scoring import calibrate_confidence
 
-from .schemas import VALID_BUCKET_FILTERS, VALID_PROFILE_MODES, VALID_RESPONSE_FORMATS
+from .schemas import (
+    VALID_BUCKET_FILTERS,
+    VALID_PROFILE_MODES,
+    VALID_RESPONSE_FORMATS,
+    LocalMcpToolError,
+)
+
+_MAX_RESOURCE_BYTES = 64 * 1024
+_POLICY_CANDIDATES: tuple[str, ...] = (".gitlytics.yml", ".gitlytics.yaml")
+_CODEOWNERS_CANDIDATES: tuple[str, ...] = (
+    ".github/CODEOWNERS",
+    "CODEOWNERS",
+    "docs/CODEOWNERS",
+)
+_AGENT_READINESS_CANDIDATES: tuple[str, ...] = (
+    "AGENTS.md",
+    ".github/copilot-instructions.md",
+    "CLAUDE.md",
+    ".claude/CLAUDE.md",
+    ".github/workflows/copilot-setup-steps.yml",
+    ".github/workflows/copilot-setup-steps.yaml",
+    ".gitlytics.yml",
+    ".gitlytics.yaml",
+    "llms.txt",
+    "docs/llms.txt",
+    "public/llms.txt",
+)
+
+
+def _resolve_allowed_root(allowed_root: Optional[Path]) -> Path:
+    if allowed_root is not None:
+        return Path(allowed_root).expanduser().resolve()
+    analyze_root_raw = (os.environ.get("GITLYTICS_ANALYZE_ROOT") or "").strip()
+    if analyze_root_raw:
+        return Path(analyze_root_raw).expanduser().resolve()
+    return Path(os.getcwd()).resolve()
+
+
+def _resolve_contained_dir(path: str, allowed_root: Optional[Path]) -> tuple[Path, Path]:
+    """Validate and resolve a directory strictly contained within allowed_root."""
+    raw = str(path or ".").strip()
+    if not raw or "\x00" in raw:
+        raise LocalMcpToolError("Invalid repository path.", code="invalid_arguments")
+    if raw.startswith("-"):
+        raise LocalMcpToolError(
+            "Repository path must not start with '-'.",
+            code="invalid_arguments",
+        )
+    root_resolved = _resolve_allowed_root(allowed_root)
+    candidate = (
+        (root_resolved / raw).resolve()
+        if not Path(raw).is_absolute()
+        else Path(raw).expanduser().resolve()
+    )
+    if candidate != root_resolved and not candidate.is_relative_to(root_resolved):
+        raise LocalMcpToolError(
+            "Requested path is outside the allowed local workspace directory.",
+            code="path_outside_workspace",
+            suggestion="Pass a relative path inside the configured workspace root.",
+        )
+    if not candidate.exists() or not candidate.is_dir():
+        raise LocalMcpToolError(
+            f"Directory does not exist: {raw}",
+            code="not_found",
+        )
+    return candidate, root_resolved
+
+
+def _read_contained_file(base_dir: Path, rel_path: str, root_resolved: Path) -> Optional[str]:
+    """Read a regular non-symlink file bounded by size and contained inside root_resolved."""
+    target = base_dir / rel_path
+    if not target.exists() or target.is_symlink() or not target.is_file():
+        return None
+    try:
+        resolved = target.resolve()
+        if not resolved.is_relative_to(root_resolved) or not resolved.is_relative_to(base_dir):
+            return None
+        if resolved.stat().st_size > _MAX_RESOURCE_BYTES:
+            return None
+        return resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
 
 
 def local_analyze_repo(
@@ -27,6 +112,26 @@ def local_analyze_repo(
     allowed_root: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Run offline Git intelligence or pre-edit behavioral risk gate with compact meta envelope."""
+    if isinstance(days, bool) or not isinstance(days, int):
+        raise LocalMcpToolError(
+            "days must be an integer between 1 and 3650.",
+            code="invalid_arguments",
+        )
+    if files is not None and (
+        isinstance(files, (str, bytes))
+        or not isinstance(files, Sequence)
+        or any(not isinstance(f, str) for f in files)
+    ):
+        raise LocalMcpToolError(
+            "files must be a list of repository-relative file path strings.",
+            code="invalid_arguments",
+        )
+    if not isinstance(staged, bool):
+        raise LocalMcpToolError(
+            "staged must be a boolean.",
+            code="invalid_arguments",
+        )
+
     clean_bucket = (bucket_filter or "source_code").strip().lower()
     if clean_bucket not in VALID_BUCKET_FILTERS:
         raise ValueError(f"bucket_filter must be one of {list(VALID_BUCKET_FILTERS)}.")
@@ -40,15 +145,7 @@ def local_analyze_repo(
     if clean_format not in VALID_RESPONSE_FORMATS:
         raise ValueError(f"response_format must be one of {list(VALID_RESPONSE_FORMATS)}.")
 
-    if allowed_root is None:
-        analyze_root_raw = (os.environ.get("GITLYTICS_ANALYZE_ROOT") or "").strip()
-        resolved_root = (
-            Path(analyze_root_raw).expanduser().resolve()
-            if analyze_root_raw
-            else Path(os.getcwd()).resolve()
-        )
-    else:
-        resolved_root = allowed_root
+    resolved_root = _resolve_allowed_root(allowed_root)
 
     explicit_files = [str(f).strip() for f in (files or ()) if str(f).strip()]
     risk_mode = bool(explicit_files or staged)
@@ -152,4 +249,222 @@ def local_analyze_repo(
     }
 
 
-__all__ = ["local_analyze_repo"]
+def local_gate_check(
+    *,
+    path: str = ".",
+    base_ref: Optional[str] = None,
+    head_ref: Optional[str] = None,
+    files: Optional[Sequence[str]] = None,
+    staged: bool = False,
+    mode: Optional[str] = None,
+    allowed_root: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Run read-only pure-Git change-risk gate evaluation within allowed_root."""
+    resolved_root = _resolve_allowed_root(allowed_root)
+    repo_root = _resolve_repo_root(path or ".", resolved_root)
+
+    from gitlytics.cli.gate import execute_gate
+
+    exit_code, risk_payload, _markdown = execute_gate(
+        repo_dir=repo_root,
+        base_ref=base_ref,
+        head_ref=head_ref,
+        files=files,
+        staged=bool(staged),
+        mode=mode,
+        sarif_out=None,
+        step_summary=None,
+        allow_env_step_summary=False,
+    )
+    return {
+        **risk_payload,
+        "exit_code": int(exit_code),
+        "would_block": bool(exit_code != 0),
+        "meta": {
+            "source": "local_gate",
+            "truncated": False,
+        },
+    }
+
+
+def local_release_check(
+    *,
+    path: str = ".",
+    since_tag: Optional[str] = None,
+    allowed_root: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Run read-only pure-Git release readiness and breaking-symbol check within allowed_root."""
+    resolved_root = _resolve_allowed_root(allowed_root)
+    repo_root = _resolve_repo_root(path or ".", resolved_root)
+
+    from gitlytics.intelligence.release_readiness import run_local_release_check
+
+    result = run_local_release_check(
+        repo_path=repo_root,
+        since_tag=since_tag,
+    )
+    return {
+        **result,
+        "meta": {
+            "source": "local_release_check",
+            "truncated": False,
+        },
+    }
+
+
+def local_repo_audit(
+    *,
+    path: str = ".",
+    days: int = 90,
+    include_mermaid: bool = False,
+    allowed_root: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Run read-only pure-Git repository intelligence audit within allowed_root."""
+    resolved_root = _resolve_allowed_root(allowed_root)
+    safe_days = max(1, min(int(days), 3650))
+
+    from gitlytics.cli.audit import run_repo_audit
+
+    result = run_repo_audit(
+        repo_path=path or ".",
+        days=safe_days,
+        include_mermaid=bool(include_mermaid),
+        allowed_root=resolved_root,
+    )
+    return {
+        **result,
+        "meta": {
+            "source": "local_repo_audit",
+            "window_days": safe_days,
+            "truncated": False,
+        },
+    }
+
+
+def read_local_policy_resource(
+    path: str = ".",
+    *,
+    allowed_root: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Read and parse .gitlytics.yml/.gitlytics.yaml safely inside allowed_root."""
+    base_dir, root_resolved = _resolve_contained_dir(path, allowed_root)
+
+    from gitlytics.intelligence.risk_gate import parse_repo_config
+
+    found_file: Optional[str] = None
+    raw_text = ""
+    for candidate in _POLICY_CANDIDATES:
+        content = _read_contained_file(base_dir, candidate, root_resolved)
+        if content is not None:
+            found_file = candidate
+            raw_text = content
+            break
+
+    parsed = parse_repo_config(raw_text)
+    serialized_rules = [
+        rule.to_dict() if hasattr(rule, "to_dict") else dict(rule)
+        for rule in (parsed.get("repo_rules") or ())
+    ]
+    return {
+        "path": str(base_dir),
+        "found": found_file is not None,
+        "policy_file": found_file,
+        "repo_rules": serialized_rules,
+        "deny_new_cycles": bool(parsed.get("deny_new_cycles", False)),
+        "forbidden_imports": list(parsed.get("forbidden_imports") or ()),
+        "code_guard": dict(parsed.get("code_guard") or {}),
+        "meta": {
+            "source": "local_policy",
+            "truncated": False,
+        },
+    }
+
+
+def read_local_agent_readiness_resource(
+    path: str = ".",
+    *,
+    allowed_root: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Evaluate agent readiness safely inside allowed_root without exposing raw instruction text."""
+    base_dir, root_resolved = _resolve_contained_dir(path, allowed_root)
+
+    from gitlytics.intelligence.agent_readiness import evaluate_agent_readiness
+
+    repo_files: dict[str, str] = {}
+    for candidate in _AGENT_READINESS_CANDIDATES:
+        content = _read_contained_file(base_dir, candidate, root_resolved)
+        if content is not None:
+            repo_files[candidate] = content
+
+    scoped_dir = base_dir / ".github" / "instructions"
+    if scoped_dir.exists() and not scoped_dir.is_symlink() and scoped_dir.is_dir():
+        try:
+            if scoped_dir.resolve().is_relative_to(root_resolved):
+                for entry in sorted(scoped_dir.iterdir()):
+                    if entry.name.casefold().endswith(".instructions.md"):
+                        rel = f".github/instructions/{entry.name}"
+                        content = _read_contained_file(base_dir, rel, root_resolved)
+                        if content is not None:
+                            repo_files[rel] = content
+        except OSError:
+            pass
+
+    readiness = evaluate_agent_readiness(repo_files)
+    return {
+        "path": str(base_dir),
+        "files_detected": sorted(repo_files.keys()),
+        **readiness,
+        "meta": {
+            "source": "local_agent_readiness",
+            "truncated": False,
+        },
+    }
+
+
+def read_local_codeowners_resource(
+    path: str = ".",
+    *,
+    allowed_root: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Read and parse CODEOWNERS safely inside allowed_root."""
+    base_dir, root_resolved = _resolve_contained_dir(path, allowed_root)
+
+    from gitlytics.intelligence.codeowners import parse_codeowners
+
+    found_file: Optional[str] = None
+    raw_text = ""
+    for candidate in _CODEOWNERS_CANDIDATES:
+        content = _read_contained_file(base_dir, candidate, root_resolved)
+        if content is not None:
+            found_file = candidate
+            raw_text = content
+            break
+
+    rules, warnings = parse_codeowners(raw_text)
+    serialized_rules = [
+        rule.to_dict() if hasattr(rule, "to_dict") else dict(rule)
+        for rule in rules
+    ]
+    return {
+        "path": str(base_dir),
+        "found": found_file is not None,
+        "codeowners_file": found_file,
+        "rule_count": len(serialized_rules),
+        "rules": serialized_rules,
+        "warnings": list(warnings),
+        "meta": {
+            "source": "local_codeowners",
+            "truncated": False,
+        },
+    }
+
+
+__all__ = [
+    "local_analyze_repo",
+    "local_gate_check",
+    "local_release_check",
+    "local_repo_audit",
+    "read_local_agent_readiness_resource",
+    "read_local_codeowners_resource",
+    "read_local_policy_resource",
+]

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import csv
 import json
 import os
 import tempfile
@@ -53,6 +54,43 @@ def sanitize_csv_cell(val):
             pass
         return "'" + val
     return val
+
+
+def _write_rows_csv_safely(path: str, rows: list[dict]) -> None:
+    """Write tidy row dicts to CSV atomically without requiring pandas."""
+    raw_target = Path(path)
+    if raw_target.is_symlink():
+        raise ValueError(f"Refusing to write CSV through symlink: {path}")
+    target = raw_target.parent.resolve() / raw_target.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".tmp_csv_", suffix=".csv", dir=target.parent
+    )
+    try:
+        fieldnames = list(dict.fromkeys(k for row in rows for k in row.keys()))
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            if fieldnames:
+                writer = csv.DictWriter(handle, fieldnames=fieldnames)
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow(
+                        {
+                            col: (
+                                ""
+                                if row.get(col) is None
+                                else sanitize_csv_cell(row.get(col))
+                            )
+                            for col in fieldnames
+                        }
+                    )
+        os.replace(tmp_path, target)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def _write_csv_safely(path: str, df) -> None:

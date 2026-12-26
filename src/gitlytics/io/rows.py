@@ -8,6 +8,8 @@ import csv
 import json
 import logging
 import math
+import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -51,6 +53,9 @@ _DEEP_KEYS: tuple[str, ...] = (
 
 _NULLISH_STRINGS = frozenset(("", "nan", "none", "null", "<na>", "nat"))
 _TRUE_STRINGS = frozenset(("true", "1", "yes", "y", "t"))
+
+MAX_CSV_FILE_BYTES: int = 50 * 1024 * 1024
+MAX_CSV_ROWS: int = 250_000
 
 
 def normalize_field(name: str) -> str:
@@ -171,9 +176,38 @@ def safe_str(val: Any, fallback: str = "") -> str:
     return str(val)
 
 
-def read_csv_rows(path: str | Path) -> tuple[list[str], list[dict[str, Any]]]:
-    """Read a CSV file into normalized row dicts with BOM handling and alias coalescing."""
-    with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+def read_csv_rows(
+    path: str | Path,
+    *,
+    max_file_bytes: int = MAX_CSV_FILE_BYTES,
+    max_rows: int = MAX_CSV_ROWS,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Read a CSV file into normalized row dicts with BOM handling, alias coalescing, and size guards."""
+    file_path = Path(path)
+    if max_file_bytes is not None and max_file_bytes < 0:
+        raise ValueError("max_file_bytes must be non-negative.")
+    if max_rows is not None and max_rows < 0:
+        raise ValueError("max_rows must be non-negative.")
+
+    pre_stat = file_path.stat()
+    if not stat.S_ISREG(pre_stat.st_mode):
+        raise ValueError(f"CSV path '{file_path}' is not a regular file.")
+    if max_file_bytes is not None and pre_stat.st_size > max_file_bytes:
+        raise ValueError(
+            f"CSV file '{file_path}' ({pre_stat.st_size} bytes) exceeds maximum allowed size "
+            f"of {max_file_bytes} bytes."
+        )
+
+    with open(file_path, "r", encoding="utf-8-sig", newline="") as handle:
+        # Re-verify the opened descriptor via fstat to close pre-open TOCTOU windows.
+        fd_stat = os.fstat(handle.fileno())
+        if not stat.S_ISREG(fd_stat.st_mode):
+            raise ValueError(f"CSV path '{file_path}' is not a regular file.")
+        if max_file_bytes is not None and fd_stat.st_size > max_file_bytes:
+            raise ValueError(
+                f"CSV file '{file_path}' ({fd_stat.st_size} bytes) exceeds maximum allowed size "
+                f"of {max_file_bytes} bytes."
+            )
         reader = csv.reader(handle)
         try:
             raw_headers = next(reader)
@@ -199,6 +233,10 @@ def read_csv_rows(path: str | Path) -> tuple[list[str], list[dict[str, Any]]]:
             for raw_row in reader:
                 if not raw_row:
                     continue
+                if max_rows is not None and len(rows) >= max_rows:
+                    raise ValueError(
+                        f"CSV file '{file_path}' exceeds maximum allowed row count of {max_rows}."
+                    )
                 row_len = len(raw_row)
                 rows.append(
                     {
@@ -213,6 +251,10 @@ def read_csv_rows(path: str | Path) -> tuple[list[str], list[dict[str, Any]]]:
             for raw_row in reader:
                 if not raw_row:
                     continue
+                if max_rows is not None and len(rows) >= max_rows:
+                    raise ValueError(
+                        f"CSV file '{file_path}' exceeds maximum allowed row count of {max_rows}."
+                    )
                 row_len = len(raw_row)
                 record: dict[str, Any] = {}
                 for col, idxs in multi_map:

@@ -154,7 +154,7 @@ def test_hook_and_action_are_zero_secret():
     inputs = action["inputs"]
     assert not any(v.get("required") for v in inputs.values())
     assert {k: inputs[k]["default"] for k in ("mode", "post-comment", "upload-sarif")} == {
-        "mode": "advisory", "post-comment": "true", "upload-sarif": "false",
+        "mode": "", "post-comment": "true", "upload-sarif": "false",
     }
     assert {"coverage-file", "base-ref"} <= inputs.keys()
     assert "secrets." not in json.dumps(action)

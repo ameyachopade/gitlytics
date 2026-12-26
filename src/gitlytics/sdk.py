@@ -11,10 +11,19 @@ from pathlib import Path
 
 from gitlytics.automation.scheduler import run_sync
 from gitlytics.core.traffic import fetch_traffic_data, fetch_traffic_rows
-from gitlytics.io.atomic import _write_csv_safely, _write_json_safely
+from gitlytics.io.atomic import (
+    _write_csv_safely,
+    _write_json_safely,
+    _write_rows_csv_safely,
+)
 from gitlytics.io.formatting import print_repo_table
-from gitlytics.io.payloads import _filter_public_only_df, build_json_payload
-from gitlytics.io.rows import build_json_payload_rows
+from gitlytics.io.payloads import (
+    _df_to_row_dicts,
+    _filter_public_only_df,
+    _require_pandas,
+    build_json_payload,
+)
+from gitlytics.io.rows import build_json_payload_rows, filter_public_only_rows
 
 logger = logging.getLogger(__name__)
 _DEFAULT_FETCH_TRAFFIC_DATA = fetch_traffic_data
@@ -67,6 +76,18 @@ def _coerce_metrics(metrics):
     raise ValueError(f"metrics must be a list/tuple/set; got {type(metrics).__name__}.")
 
 
+def _guard_empty_save(save_file: str, is_empty: bool, allow_empty_save: bool) -> bool:
+    """Refuse to overwrite an existing file with empty output unless explicitly allowed."""
+    if is_empty and not allow_empty_save:
+        if Path(save_file).exists():
+            raise ValueError(
+                f"Refusing to overwrite existing file {str(save_file)!r} with an "
+                "empty result. Pass allow_empty_save=True to permit this."
+            )
+        return False
+    return True
+
+
 def fetch_traffic(
     token: str,
     repo_name=None,
@@ -84,7 +105,7 @@ def fetch_traffic(
         token: GitHub Personal Access Token with ``repo`` scope.
         repo_name: Single ``"owner/repo"`` string, list of names, or ``None`` for all repos.
         print_table: If ``True``, print an ASCII summary table to stdout.
-        return_format: ``"dataframe"``, ``"timeseries"``, or ``"summary"``.
+        return_format: ``"dataframe"``, ``"timeseries"``, ``"summary"``, or ``"records"``.
         save_file: Optional output path (``.json`` writes JSON, anything else writes CSV).
         metrics: Optional list of metric names to include.
         export_public_only: Strip private repositories from saved files and JSON payloads.
@@ -92,6 +113,12 @@ def fetch_traffic(
     """
     token = (token or "").strip() if isinstance(token, str) else token
     metrics = _coerce_metrics(metrics)
+
+    if return_format not in {"dataframe", "timeseries", "summary", "records"}:
+        raise ValueError(
+            f"Invalid return_format={return_format!r}. "
+            "Choose one of: 'dataframe', 'timeseries', 'summary', 'records'."
+        )
 
     # Zero-pandas fast path for raw tidy records when not printing a table.
     if (
@@ -101,7 +128,12 @@ def fetch_traffic(
     ):
         rows = fetch_traffic_rows(token, repo_name, metrics)
         if export_public_only:
-            rows = [r for r in rows if not r.get("is_private")]
+            rows = filter_public_only_rows(rows)
+        if save_file and _guard_empty_save(save_file, not rows, allow_empty_save):
+            if Path(save_file).suffix.lower() == ".json":
+                _write_json_safely(str(save_file), rows)
+            else:
+                _write_rows_csv_safely(str(save_file), rows)
         return rows
 
     # Zero-pandas fast path for summary/timeseries JSON queries when not printing a table.
@@ -116,16 +148,14 @@ def fetch_traffic(
             return_format=return_format,
             export_public_only=export_public_only,
         )
-        if save_file:
-            if not payload.get("repositories") and not allow_empty_save:
-                if Path(save_file).exists():
-                    raise ValueError(
-                        f"Refusing to overwrite existing file {str(save_file)!r} with an "
-                        "empty result. Pass allow_empty_save=True to permit this."
-                    )
-            else:
-                _write_json_safely(str(save_file), payload)
+        if save_file and _guard_empty_save(
+            save_file, not payload.get("repositories"), allow_empty_save
+        ):
+            _write_json_safely(str(save_file), payload)
         return payload
+
+    if return_format == "dataframe" or print_table:
+        _require_pandas()
 
     df = fetch_traffic_data(token, repo_name, metrics)
 
@@ -135,14 +165,7 @@ def fetch_traffic(
     if return_format == "dataframe":
         if save_file:
             export_df = _filter_public_only_df(df) if export_public_only else df
-            # Refuse to overwrite an existing export with empty data unless opted in.
-            if export_df.empty and not allow_empty_save:
-                if Path(save_file).exists():
-                    raise ValueError(
-                        f"Refusing to overwrite existing file {str(save_file)!r} with an "
-                        "empty result. Pass allow_empty_save=True to permit this."
-                    )
-            else:
+            if _guard_empty_save(save_file, export_df.empty, allow_empty_save):
                 if Path(save_file).suffix.lower() == ".json":
                     payload = build_json_payload(
                         export_df,
@@ -154,25 +177,25 @@ def fetch_traffic(
                     _write_csv_safely(str(save_file), export_df)
         return df
 
-    if return_format not in {"timeseries", "summary"}:
-        raise ValueError(
-            f"Invalid return_format={return_format!r}. "
-            "Choose one of: 'dataframe', 'timeseries', 'summary'."
-        )
+    if return_format == "records":
+        rows = _df_to_row_dicts(df) if df is not None and not df.empty else []
+        if export_public_only:
+            rows = filter_public_only_rows(rows)
+        if save_file and _guard_empty_save(save_file, not rows, allow_empty_save):
+            if Path(save_file).suffix.lower() == ".json":
+                _write_json_safely(str(save_file), rows)
+            else:
+                _write_rows_csv_safely(str(save_file), rows)
+        return rows
 
     payload = build_json_payload(
         df, return_format=return_format, export_public_only=export_public_only
     )
 
-    if save_file:
-        if not payload.get("repositories") and not allow_empty_save:
-            if Path(save_file).exists():
-                raise ValueError(
-                    f"Refusing to overwrite existing file {str(save_file)!r} with an "
-                    "empty result. Pass allow_empty_save=True to permit this."
-                )
-        else:
-            _write_json_safely(str(save_file), payload)
+    if save_file and _guard_empty_save(
+        save_file, not payload.get("repositories"), allow_empty_save
+    ):
+        _write_json_safely(str(save_file), payload)
 
     return payload
 

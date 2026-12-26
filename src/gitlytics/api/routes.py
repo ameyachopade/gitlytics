@@ -28,7 +28,8 @@ from gitlytics.exceptions import (
     TokenExpiredError,
 )
 from gitlytics.io.csv import process_uploaded_csv
-from gitlytics.io.payloads import _to_bool, build_react_payload
+from gitlytics.io.payloads import _require_pandas, _to_bool, build_react_payload
+from gitlytics.io.rows import build_react_payload_rows, read_csv_rows, safe_str
 
 from . import cache
 from .security import (
@@ -164,6 +165,11 @@ def get_traffic(request: Request, token: str = Body("", embed=True)):
     if not ok:
         raise HTTPException(status_code=401, detail="Invalid token")
 
+    try:
+        pd = _require_pandas()
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
     data_dir = os.environ.get("GITLYTICS_DATA_DIR")
     dfs = []
     if data_dir:
@@ -187,6 +193,8 @@ def get_traffic(request: Request, token: str = Body("", embed=True)):
             for csv_file in csv_files:
                 try:
                     frame = cache._read_csv_cached(csv_file)
+                except ImportError as exc:
+                    raise HTTPException(status_code=503, detail=str(exc))
                 except Exception as exc:
                     logger.warning(f"Skipping unreadable CSV '{csv_file}': {exc}")
                     continue
@@ -198,12 +206,12 @@ def get_traffic(request: Request, token: str = Body("", embed=True)):
                     continue
                 dfs.append(frame)
 
-    import pandas as pd
-
     try:
         live_df = cache._cached_live_traffic(active_token)
     except TokenExpiredError:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
         logger.warning(f"Failed to fetch live traffic: {exc}")
         live_df = pd.DataFrame()
@@ -352,13 +360,15 @@ async def upload_csv(
                         detail=f"CSV too large. Maximum size is {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
                     )
                 out.write(chunk)
-        import pandas as pd
+        pd = _require_pandas()
 
         df = process_uploaded_csv(tmp_path)
         df = df.replace([float("inf"), float("-inf")], None).where(pd.notnull(df), None)
         return build_react_payload(df, deep_stats=None)
     except HTTPException:
         raise
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
         logger.warning("CSV upload failed: %s", exc)
         raise HTTPException(status_code=400, detail="Failed to process CSV upload.")
@@ -371,22 +381,38 @@ async def upload_csv(
                 pass
 
 
+def _require_local_auth_if_shared(
+    request: Request,
+    authorization: str | None = None,
+    *,
+    resource_label: str = "local workspace access",
+) -> str | None:
+    """Enforce same-origin checks and require Bearer auth when env-token fallback is disabled."""
+    _require_browser_same_origin(request)
+    if _env_token_allowed():
+        return None
+    # Non-loopback or shared dashboard binds must never expose local CSV vaults
+    # or workspace Git repositories unauthenticated; validate a Bearer token.
+    tok = (authorization or "").strip()
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:].strip()
+    if not tok:
+        raise HTTPException(
+            status_code=401,
+            detail=f"Authentication required for {resource_label}.",
+        )
+    ok, caller_login = cache._validate_token_cached(tok)
+    if not ok or not caller_login:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    return caller_login
+
+
 @router.get("/api/local/vault")
 def get_local_vault(request: Request, authorization: str | None = Header(default=None)):
     """Return offline CSV vault summary and rows for the unified Local Vault Console."""
-    _require_browser_same_origin(request)
-    caller_login: str | None = None
-    if not _env_token_allowed():
-        # Non-loopback / shared dashboard binds must never expose local CSV vaults
-        # unauthenticated; require a valid Bearer token and scope rows to caller_login.
-        tok = (authorization or "").strip()
-        if tok.lower().startswith("bearer "):
-            tok = tok[7:].strip()
-        if not tok:
-            raise HTTPException(status_code=401, detail="Authentication required for vault access.")
-        ok, caller_login = cache._validate_token_cached(tok)
-        if not ok or not caller_login:
-            raise HTTPException(status_code=401, detail="Invalid token")
+    caller_login = _require_local_auth_if_shared(
+        request, authorization, resource_label="vault access"
+    )
     data_dir = os.environ.get("GITLYTICS_DATA_DIR") or "./data"
     data_dir_path = Path(data_dir)
     if not data_dir_path.exists() or not data_dir_path.is_dir():
@@ -426,18 +452,17 @@ def get_local_vault(request: Request, authorization: str | None = Header(default
             "traffic": [],
         }
 
-    import pandas as pd
-
-    dfs = []
+    # Read CSV archives with pure-Python rows so local vault never requires pandas.
+    all_rows: list[dict] = []
     for csv_file in csv_files:
         try:
-            frame = cache._read_csv_cached(csv_file)
-            if "date" in frame.columns and "repository" in frame.columns:
-                dfs.append(frame)
+            cols, rows = read_csv_rows(csv_file)
+            if "date" in cols and "repository" in cols:
+                all_rows.extend(rows)
         except Exception as exc:
             logger.warning("Skipping unreadable CSV '%s': %s", csv_file, exc)
 
-    if not dfs:
+    if not all_rows:
         return {
             "data_dir": str(data_dir),
             "repositories": [],
@@ -450,13 +475,20 @@ def get_local_vault(request: Request, authorization: str | None = Header(default
             "traffic": [],
         }
 
-    df = pd.concat(dfs, ignore_index=True)
     if caller_login:
         owner_prefix = f"{caller_login.lower()}/"
-        df = df[df["repository"].astype(str).str.strip().str.lower().str.startswith(owner_prefix)]
-    df = df.drop_duplicates(subset=["date", "repository"], keep="last")
-    df = df.replace([float("inf"), float("-inf")], None).where(pd.notnull(df), None)
-    traffic = build_react_payload(df, deep_stats=None)
+        all_rows = [
+            row
+            for row in all_rows
+            if safe_str(row.get("repository")).strip().lower().startswith(owner_prefix)
+        ]
+
+    # Deduplicate on (date, repository), keeping the latest archive row (monthly over yearly).
+    deduped_map: dict[tuple[str, str], dict] = {}
+    for row in all_rows:
+        key = (safe_str(row.get("date")), safe_str(row.get("repository")))
+        deduped_map[key] = row
+    traffic = build_react_payload_rows(list(deduped_map.values()), deep_stats=None)
 
     repos = [
         str(item.get("repository") or item.get("name") or "")
@@ -483,11 +515,12 @@ def post_local_analyze(
     days: int = Body(90, embed=True),
     bucket: str = Body("source_code", embed=True),
     profile: str | None = Body(None, embed=True),
+    authorization: str | None = Header(default=None),
 ):
     """Run offline pure-Git analysis scoped strictly within the current workspace directory."""
     from gitlytics.intelligence.local_git import analyze_local_repo
 
-    _require_browser_same_origin(request)
+    _require_local_auth_if_shared(request, authorization, resource_label="local analysis")
     allowed_root = Path(os.environ.get("GITLYTICS_ANALYZE_ROOT") or os.getcwd()).resolve()
     profile_override = None if (not profile or profile == "auto") else profile
     try:
@@ -513,13 +546,14 @@ def post_local_risk_check(
     days: int = Body(90, embed=True),
     bucket: str = Body("source_code", embed=True),
     profile: str | None = Body(None, embed=True),
+    authorization: str | None = Header(default=None),
 ):
     """Evaluate pre-edit behavioral risk for target or staged files inside allowed_root."""
     from gitlytics.intelligence.local_git import analyze_local_repo, get_staged_files
     from gitlytics.intelligence.risk_gate import evaluate_change_risk, load_local_repo_rules
     from gitlytics.intelligence.scoring import calibrate_confidence
 
-    _require_browser_same_origin(request)
+    _require_local_auth_if_shared(request, authorization, resource_label="local risk checks")
     allowed_root = Path(os.environ.get("GITLYTICS_ANALYZE_ROOT") or os.getcwd()).resolve()
     profile_override = None if (not profile or profile == "auto") else profile
     try:

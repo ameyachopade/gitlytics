@@ -632,6 +632,7 @@ class TestLocalAnalyzeEndpoint:
     def test_local_analyze_post_returns_findings_within_workspace(self, tmp_path, monkeypatch):
         monkeypatch.delenv("GITLYTICS_TOKEN", raising=False)
         monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        monkeypatch.setenv("GITLYTICS_ALLOW_ENV_TOKEN", "1")
         monkeypatch.setenv("GITLYTICS_ANALYZE_ROOT", str(tmp_path))
         _create_local_analysis_repo(tmp_path / "repo")
 
@@ -648,6 +649,7 @@ class TestLocalAnalyzeEndpoint:
         assert finding["commits"][0]["subject"] == "Add local app"
 
     def test_local_analyze_rejects_path_outside_workspace(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GITLYTICS_ALLOW_ENV_TOKEN", "1")
         monkeypatch.setenv("GITLYTICS_ANALYZE_ROOT", str(tmp_path))
 
         response = client.post(

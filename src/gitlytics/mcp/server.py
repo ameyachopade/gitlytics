@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ameya Sanjay Chopade
 # SPDX-License-Identifier: LicenseRef-Apache-2.0-with-Commons-Clause
-"""Zero-dependency local MCP 2025-03-26 stdio server (`gitlytics mcp`).
+"""Zero-dependency local MCP 2025-06-18 stdio server (`gitlytics mcp`).
 
 Security invariants:
 - No tool schema exposes a `token` or credential argument so secrets never
@@ -10,11 +10,16 @@ Security invariants:
   sys.stderr so sys.stdout carries only newline-delimited JSON-RPC 2.0 frames.
 - CSV vault queries read only `traffic_*.csv` files directly inside the
   configured `data_dir`.
+- `--readonly` blocks mutating tools before touching disk or network.
+- `--lockdown` recursively redacts untrusted commit messages, branch names,
+  author/committer identities, and repository policy free-text across tool
+  results and resource reads.
 """
 
 from __future__ import annotations
 
 import contextlib
+import difflib
 import importlib
 import json
 import logging
@@ -22,11 +27,20 @@ import os
 import sys
 from pathlib import Path
 from typing import Any, Optional, TextIO
+from urllib.parse import parse_qs, urlsplit
 
 from gitlytics._version import __version__
 from gitlytics.io.rows import safe_int
 
-from .intelligence_tools import local_analyze_repo
+from .intelligence_tools import (
+    local_analyze_repo,
+    local_gate_check,
+    local_release_check,
+    local_repo_audit,
+    read_local_agent_readiness_resource,
+    read_local_codeowners_resource,
+    read_local_policy_resource,
+)
 from .schemas import (
     LOCAL_PROMPT_DEFINITIONS,
     LOCAL_RESOURCE_DEFINITIONS,
@@ -34,6 +48,7 @@ from .schemas import (
     LOCAL_TOOL_BY_NAME,
     LOCAL_TOOL_DEFINITIONS,
     MAX_LOCAL_WIDGET_BATCH_SIZE,
+    LocalMcpToolError,
 )
 from .vault_tools import (
     aggregate_weekly_rows as _aggregate_weekly_rows,
@@ -53,7 +68,105 @@ from .widget_tools import (
 logger = logging.getLogger(__name__)
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
-DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+DEFAULT_PROTOCOL_VERSION = "2025-06-18"
+
+LOCKDOWN_REDACTED_MARKER = "[redacted:lockdown]"
+
+# Keys whose string values may carry untrusted repository text (commit messages,
+# branch names, author identities, or .gitlytics.yml / CODEOWNERS free-text).
+_LOCKDOWN_REDACTED_STRING_KEYS: frozenset[str] = frozenset(
+    {
+        "subject",
+        "message",
+        "commit_message",
+        "body",
+        "title",
+        "pr_title",
+        "release_title",
+        "release_notes_markdown",
+        "agent_prompt",
+        "raw_content",
+        "raw_text",
+        "raw_yaml",
+        "why_it_matters",
+        "reason",
+        "fix_prompt",
+        "prompt",
+        "how_to_fix",
+        "autofix_label",
+        "comment",
+        "notes",
+        "description",
+        "proof",
+        "summary",
+        "detail",
+        "pattern",
+        "from",
+        "to",
+        "top_referrers",
+        "top_paths",
+        "referrers",
+        "popular_paths",
+        "referrer",
+        "suggested_codeowners_snippet",
+        "suggested_patch",
+        "branch",
+        "head_branch",
+        "base_branch",
+        "since_tag",
+        "author",
+        "committer",
+        "primary_author",
+        "top_author",
+        "author_name",
+        "committer_name",
+        "author_email",
+        "committer_email",
+        "email",
+        "owner",
+    }
+)
+
+# Keys whose list-of-strings values may embed untrusted commit/policy text or handles.
+_LOCKDOWN_REDACTED_LIST_KEYS: frozenset[str] = frozenset(
+    {
+        "guardrail_checks",
+        "commit_messages",
+        "comments",
+        "authors",
+        "reviewers",
+        "owners",
+        "suggested_owners",
+        "declared_owners",
+        "active_declared_owners",
+        "stale_owners",
+        "patch_suggestions",
+        "warnings",
+        "referrers",
+        "popular_paths",
+        "top_referrers",
+        "top_paths",
+    }
+)
+
+# Policy containers whose rule `id` values originate from untrusted repository config.
+_LOCKDOWN_UNTRUSTED_ID_CONTAINERS: frozenset[str] = frozenset(
+    {
+        "repo_rules",
+        "matched_rules",
+        "forbidden_imports",
+    }
+)
+
+# Traffic containers whose nested `path` or `url` entries come from external traffic sources.
+_LOCKDOWN_UNTRUSTED_PATH_CONTAINERS: frozenset[str] = frozenset(
+    {
+        "referrers",
+        "popular_paths",
+        "top_referrers",
+        "top_paths",
+    }
+)
 
 _LAZY_MCP_DEPS: dict[str, tuple[str, str]] = {
     "fetch_traffic": ("gitlytics.sdk", "fetch_traffic"),
@@ -90,11 +203,228 @@ def _resolve_env_token() -> Optional[str]:
 def _require_env_token() -> str:
     token = _resolve_env_token()
     if not token:
-        raise ValueError(
+        raise LocalMcpToolError(
             "No GitHub token found in environment. Set GITLYTICS_TOKEN or GITHUB_TOKEN "
-            "in your MCP client env config (never paste tokens into chat)."
+            "in your MCP client env config (never paste tokens into chat).",
+            code="missing_token",
+            suggestion="Configure GITLYTICS_TOKEN or GITHUB_TOKEN in the MCP client environment.",
         )
     return token
+
+
+def _scrub_lockdown_value(
+    value: Any,
+    *,
+    key: Optional[str] = None,
+    parent_key: Optional[str] = None,
+) -> Any:
+    """Recursively redact untrusted free-text fields while preserving structural metrics."""
+    if isinstance(value, str):
+        if key in _LOCKDOWN_REDACTED_STRING_KEYS:
+            return LOCKDOWN_REDACTED_MARKER
+        if key == "id" and parent_key in _LOCKDOWN_UNTRUSTED_ID_CONTAINERS:
+            return LOCKDOWN_REDACTED_MARKER
+        if key in ("path", "url") and parent_key in _LOCKDOWN_UNTRUSTED_PATH_CONTAINERS:
+            return LOCKDOWN_REDACTED_MARKER
+        return value
+    if isinstance(value, dict):
+        scrubbed: dict[str, Any] = {}
+        for k, v in value.items():
+            k_str = str(k)
+            next_parent = k_str if isinstance(v, (dict, list, tuple)) else parent_key
+            scrubbed[k] = _scrub_lockdown_value(v, key=k_str, parent_key=next_parent)
+        return scrubbed
+    if isinstance(value, (list, tuple)):
+        if key in _LOCKDOWN_REDACTED_LIST_KEYS:
+            return [
+                LOCKDOWN_REDACTED_MARKER
+                if isinstance(item, str)
+                else _scrub_lockdown_value(item, parent_key=key)
+                for item in value
+            ]
+        return [_scrub_lockdown_value(item, parent_key=key) for item in value]
+    return value
+
+
+def _apply_lockdown(payload: Any) -> Any:
+    """Scrub a tool or resource payload for lockdown mode and mark meta.lockdown=True."""
+    scrubbed = _scrub_lockdown_value(payload)
+    if isinstance(scrubbed, dict):
+        meta = scrubbed.get("meta")
+        if isinstance(meta, dict):
+            scrubbed["meta"] = {**meta, "lockdown": True}
+        else:
+            scrubbed["meta"] = {"lockdown": True}
+    return scrubbed
+
+
+def _is_mutating_tool(canonical_name: str) -> bool:
+    tool_def = LOCAL_TOOL_BY_NAME.get(canonical_name)
+    if tool_def is None:
+        return False
+    annotations = tool_def.get("annotations") or {}
+    return annotations.get("readOnlyHint") is False
+
+
+def _build_unknown_args_error(
+    tool_name: str,
+    unknown: list[str],
+    allowed: frozenset[str],
+) -> LocalMcpToolError:
+    allowed_sorted = sorted(allowed)
+    hints: list[str] = []
+    for bad_key in unknown:
+        matches = difflib.get_close_matches(bad_key, allowed_sorted, n=1, cutoff=0.6)
+        if matches:
+            hints.append(f"did you mean '{matches[0]}'?")
+    if hints:
+        hint_text = "; ".join(hints)
+        message = f"Unsupported argument(s) for {tool_name}: {unknown} ({hint_text})."
+        suggestion = f"Check parameter names for {tool_name}: {hint_text} Allowed: {allowed_sorted}."
+    else:
+        message = f"Unsupported argument(s) for {tool_name}: {unknown}."
+        suggestion = f"Allowed parameters for {tool_name}: {allowed_sorted}."
+    return LocalMcpToolError(message, code="invalid_arguments", suggestion=suggestion)
+
+
+def _validate_tool_arguments(
+    tool_name: str,
+    schema: dict[str, Any],
+    arguments: dict[str, Any],
+) -> None:
+    """Validate required fields and strict JSON Schema types before tool dispatch."""
+    properties: dict[str, Any] = schema.get("properties") or {}
+    required_keys: list[str] = list(schema.get("required") or ())
+
+    for req_key in required_keys:
+        if req_key not in arguments or arguments[req_key] is None:
+            raise LocalMcpToolError(
+                f"Missing required argument '{req_key}' for {tool_name}.",
+                code="invalid_arguments",
+                suggestion=f"Provide required parameter '{req_key}' when calling {tool_name}.",
+            )
+
+    for key, val in arguments.items():
+        prop = properties.get(key)
+        if not isinstance(prop, dict):
+            continue
+        expected_type = prop.get("type")
+        if expected_type == "boolean":
+            if not isinstance(val, bool):
+                raise LocalMcpToolError(
+                    f"Argument '{key}' for {tool_name} must be a boolean.",
+                    code="invalid_arguments",
+                    suggestion=f"Pass true or false (JSON boolean) for '{key}'.",
+                )
+        elif expected_type == "integer":
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise LocalMcpToolError(
+                    f"Argument '{key}' for {tool_name} must be an integer.",
+                    code="invalid_arguments",
+                    suggestion=f"Pass a JSON integer for '{key}'.",
+                )
+            minimum = prop.get("minimum")
+            maximum = prop.get("maximum")
+            if minimum is not None and val < minimum:
+                raise LocalMcpToolError(
+                    f"Argument '{key}' for {tool_name} must be >= {minimum} (got {val}).",
+                    code="invalid_arguments",
+                    suggestion=f"Pass an integer between {minimum} and {maximum}.",
+                )
+            if maximum is not None and val > maximum:
+                raise LocalMcpToolError(
+                    f"Argument '{key}' for {tool_name} must be <= {maximum} (got {val}).",
+                    code="invalid_arguments",
+                    suggestion=f"Pass an integer between {minimum} and {maximum}.",
+                )
+        elif expected_type == "string":
+            if not isinstance(val, str):
+                raise LocalMcpToolError(
+                    f"Argument '{key}' for {tool_name} must be a string.",
+                    code="invalid_arguments",
+                )
+            allowed_enum = prop.get("enum")
+            if allowed_enum is not None and val not in allowed_enum:
+                raise LocalMcpToolError(
+                    f"Argument '{key}' for {tool_name} must be one of {list(allowed_enum)}.",
+                    code="invalid_arguments",
+                    suggestion=f"Use one of: {', '.join(str(v) for v in allowed_enum)}.",
+                )
+        elif expected_type == "array":
+            if not isinstance(val, list):
+                raise LocalMcpToolError(
+                    f"Argument '{key}' for {tool_name} must be an array.",
+                    code="invalid_arguments",
+                    suggestion=f"Pass a JSON array for '{key}'.",
+                )
+            min_items = prop.get("minItems")
+            max_items = prop.get("maxItems")
+            if min_items is not None and len(val) < min_items:
+                raise LocalMcpToolError(
+                    f"Argument '{key}' for {tool_name} must contain at least {min_items} item(s).",
+                    code="invalid_arguments",
+                )
+            if max_items is not None and len(val) > max_items:
+                raise LocalMcpToolError(
+                    f"Argument '{key}' for {tool_name} must contain at most {max_items} item(s).",
+                    code="invalid_arguments",
+                )
+            item_schema = prop.get("items") or {}
+            item_type = item_schema.get("type") if isinstance(item_schema, dict) else None
+            if item_type == "string" and any(not isinstance(el, str) for el in val):
+                raise LocalMcpToolError(
+                    f"All elements of '{key}' for {tool_name} must be strings.",
+                    code="invalid_arguments",
+                )
+            if item_type == "object" and any(not isinstance(el, dict) for el in val):
+                raise LocalMcpToolError(
+                    f"All elements of '{key}' for {tool_name} must be JSON objects.",
+                    code="invalid_arguments",
+                )
+        elif expected_type == "object":
+            if not isinstance(val, dict):
+                raise LocalMcpToolError(
+                    f"Argument '{key}' for {tool_name} must be a JSON object.",
+                    code="invalid_arguments",
+                )
+
+
+def _validate_prompt_path(raw: Any) -> str:
+    """Validate a relative repository path before interpolating it into prompt instructions."""
+    if raw is None:
+        return "."
+    if not isinstance(raw, str):
+        raise ValueError("Prompt argument 'path' must be a string.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return "."
+    if len(cleaned) > 256:
+        raise ValueError("Prompt argument 'path' is too long.")
+    if cleaned.startswith("-"):
+        raise ValueError("Prompt argument 'path' must not start with '-'.")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in ("'", '"', "`") for ch in cleaned):
+        raise ValueError("Prompt argument 'path' contains forbidden control or quote characters.")
+    if ".." in Path(cleaned.replace("\\", "/")).parts:
+        raise ValueError("Prompt argument 'path' must not contain '..' traversal segments.")
+    return cleaned
+
+
+def _validate_prompt_since_tag(raw: Any) -> Optional[str]:
+    """Validate a Git tag/ref before interpolating it into prompt instructions."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("Prompt argument 'since_tag' must be a string.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 256 or ".." in cleaned:
+        raise ValueError("Prompt argument 'since_tag' must be a single valid Git tag or ref.")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in ("'", '"', "`") for ch in cleaned):
+        raise ValueError("Prompt argument 'since_tag' contains forbidden control or quote characters.")
+    from gitlytics.intelligence._git_runner import validate_git_ref
+
+    return validate_git_ref(cleaned)
 
 
 def _tool_result(
@@ -121,12 +451,45 @@ def _tool_result(
 class LocalMcpServer:
     """In-process JSON-RPC 2.0 dispatcher for local stdio `gitlytics mcp`."""
 
-    def __init__(self, data_dir: str = "./data", api_base: str = "https://api.gitlytics.dev"):
+    def __init__(
+        self,
+        data_dir: str = "./data",
+        api_base: str = "https://api.gitlytics.dev",
+        *,
+        readonly: bool = False,
+        lockdown: bool = False,
+        allowed_root: Optional[str | Path] = None,
+    ):
         self.data_dir = Path(data_dir).expanduser().resolve()
         cleaned_base = (api_base or "https://api.gitlytics.dev").strip().rstrip("/")
         if not cleaned_base.startswith(("https://", "http://")):
             raise ValueError("api_base must start with https:// or http://")
         self.api_base = cleaned_base
+        self.readonly = bool(readonly)
+        self.lockdown = bool(lockdown)
+        self._explicit_allowed_root: Optional[Path] = (
+            Path(allowed_root).expanduser().resolve() if allowed_root is not None else None
+        )
+
+    def _get_allowed_root(self) -> Path:
+        if self._explicit_allowed_root is not None:
+            return self._explicit_allowed_root
+        analyze_root_raw = (os.environ.get("GITLYTICS_ANALYZE_ROOT") or "").strip()
+        if analyze_root_raw:
+            return Path(analyze_root_raw).expanduser().resolve()
+        return Path(os.getcwd()).resolve()
+
+    def _finalize_result(
+        self,
+        payload: Any,
+        *,
+        text_override: Optional[str] = None,
+    ) -> dict[str, Any]:
+        if self.lockdown:
+            payload = _apply_lockdown(payload)
+            # Re-serialize from the scrubbed payload so text_override never bypasses lockdown.
+            text_override = None
+        return _tool_result(payload, is_error=False, text_override=text_override)
 
     def _list_vault_files(self) -> list[dict[str, Any]]:
         return list_vault_files(self.data_dir)
@@ -136,12 +499,16 @@ class LocalMcpServer:
         repo_name: Optional[str] = None,
         days: int = 90,
         granularity: str = "daily",
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
     ) -> dict[str, Any]:
         return query_csv_vault(
             self.data_dir,
             repo_name=repo_name,
             days=days,
             granularity=granularity,
+            limit=limit,
+            cursor=cursor,
             validate_owner_repo_fn=_resolve_dep("validate_owner_repo"),
         )
 
@@ -174,29 +541,50 @@ class LocalMcpServer:
         )
 
     def _read_resource(self, uri: str) -> Optional[dict[str, Any]]:
-        if uri == "gitlytics://local/vault-summary":
+        parsed_uri = urlsplit(uri)
+        base_uri = f"{parsed_uri.scheme}://{parsed_uri.netloc}{parsed_uri.path}"
+        query_params = parse_qs(parsed_uri.query, keep_blank_values=False)
+        rel_path = (query_params.get("path") or ["."])[0]
+
+        data: Optional[dict[str, Any]] = None
+        if base_uri == "gitlytics://local/vault-summary" and not parsed_uri.query:
             data = self._query_csv_vault(days=90, granularity="summary")
-            return {
-                "contents": [
-                    {
-                        "uri": uri,
-                        "mimeType": "application/json",
-                        "text": json.dumps(data, separators=(",", ":")),
-                    }
-                ]
+        elif base_uri == "gitlytics://local/files" and not parsed_uri.query:
+            data = {
+                "data_dir": str(self.data_dir),
+                "files": self._list_vault_files(),
+                "meta": {"source": "local_csv_vault", "truncated": False},
             }
-        if uri == "gitlytics://local/files":
-            data = {"data_dir": str(self.data_dir), "files": self._list_vault_files()}
-            return {
-                "contents": [
-                    {
-                        "uri": uri,
-                        "mimeType": "application/json",
-                        "text": json.dumps(data, separators=(",", ":")),
-                    }
-                ]
-            }
-        return None
+        elif base_uri == "gitlytics://local/policy":
+            data = read_local_policy_resource(
+                rel_path,
+                allowed_root=self._get_allowed_root(),
+            )
+        elif base_uri == "gitlytics://local/agent-readiness":
+            data = read_local_agent_readiness_resource(
+                rel_path,
+                allowed_root=self._get_allowed_root(),
+            )
+        elif base_uri == "gitlytics://local/codeowners":
+            data = read_local_codeowners_resource(
+                rel_path,
+                allowed_root=self._get_allowed_root(),
+            )
+        else:
+            return None
+
+        if self.lockdown:
+            data = _apply_lockdown(data)
+
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": json.dumps(data, separators=(",", ":"), default=str),
+                }
+            ]
+        }
 
     def _get_prompt(self, name: str, arguments: dict[str, Any]) -> Optional[dict[str, Any]]:
         args = arguments if isinstance(arguments, dict) else {}
@@ -230,21 +618,94 @@ class LocalMcpServer:
                 "description": LOCAL_PROMPT_DEFINITIONS[1]["description"],
                 "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
             }
+        if name == "pre_commit_guard":
+            repo_path = _validate_prompt_path(args.get("path"))
+            raw_staged = args.get("staged", True)
+            if isinstance(raw_staged, bool):
+                use_staged = raw_staged
+            elif isinstance(raw_staged, str) and raw_staged.strip().lower() in (
+                "true",
+                "false",
+                "1",
+                "0",
+                "yes",
+                "no",
+            ):
+                use_staged = raw_staged.strip().lower() not in ("false", "0", "no")
+            else:
+                raise ValueError("Prompt argument 'staged' must be a boolean or 'true'/'false'.")
+            text = (
+                f"Run a pre-commit behavioral risk guard on '{repo_path}'.\n"
+                f"1. Call local_gate_check(path='{repo_path}', staged={use_staged}) to inspect risk level, "
+                "matched .gitlytics.yml rules, missing co-change partners, and new import cycles.\n"
+                "2. Read gitlytics://local/policy and gitlytics://local/codeowners if rules or owners are flagged.\n"
+                "3. Report blocking issues, missing coupled files, and suggested reviewers before committing."
+            )
+            return {
+                "description": LOCAL_PROMPT_DEFINITIONS[2]["description"],
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+            }
+        if name == "release_readiness_audit":
+            repo_path = _validate_prompt_path(args.get("path"))
+            since_tag = _validate_prompt_since_tag(args.get("since_tag"))
+            tag_arg = f", since_tag='{since_tag}'" if since_tag else ""
+            text = (
+                f"Run an offline pre-release readiness audit on '{repo_path}'.\n"
+                f"1. Call local_release_check(path='{repo_path}'{tag_arg}) to check exported symbol breaking "
+                "changes, hotspot overlap, and the readiness verdict.\n"
+                f"2. Call local_repo_audit(path='{repo_path}', days=90) to inspect agent readiness, "
+                "CODEOWNERS drift, god modules, package cycles, and AI durability.\n"
+                "3. Summarize release blockers, breaking changes, and recommended pre-tag actions."
+            )
+            return {
+                "description": LOCAL_PROMPT_DEFINITIONS[3]["description"],
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+            }
         return None
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(arguments, dict):
-            return _tool_result({"error": "Tool arguments must be a JSON object."}, is_error=True)
+            err = LocalMcpToolError(
+                "Tool arguments must be a JSON object.",
+                code="invalid_arguments",
+            )
+            return _tool_result(err.to_payload(), is_error=True)
 
         canonical_name = "analyze_local_repo" if name == "local_analyze_repo" else name
         allowed = LOCAL_TOOL_ALLOWED_ARGS.get(canonical_name)
-        if allowed is not None:
-            unknown = sorted(set(arguments.keys()) - allowed)
-            if unknown:
-                return _tool_result(
-                    {"error": f"Unsupported argument(s) for {name}: {unknown}."},
-                    is_error=True,
-                )
+        if allowed is None:
+            matches = difflib.get_close_matches(
+                name, sorted(LOCAL_TOOL_BY_NAME.keys()), n=1, cutoff=0.6
+            )
+            suggestion = f"Did you mean '{matches[0]}'?" if matches else None
+            err = LocalMcpToolError(
+                f"Unknown tool: {name}",
+                code="unknown_tool",
+                suggestion=suggestion,
+            )
+            return _tool_result(err.to_payload(), is_error=True)
+
+        unknown = sorted(set(arguments.keys()) - allowed)
+        if unknown:
+            err = _build_unknown_args_error(name, unknown, allowed)
+            return _tool_result(err.to_payload(), is_error=True)
+
+        # Enforce --readonly policy BEFORE touching tokens, disk, or network.
+        if self.readonly and _is_mutating_tool(canonical_name):
+            err = LocalMcpToolError(
+                f"Tool '{canonical_name}' is blocked in --readonly mode.",
+                code="readonly_blocked",
+                suggestion="Restart `gitlytics mcp` without `--readonly` to allow mutating operations.",
+            )
+            return _tool_result(err.to_payload(), is_error=True)
+
+        # Enforce required arguments and strict JSON Schema types before tool execution.
+        tool_def = LOCAL_TOOL_BY_NAME.get(canonical_name)
+        if tool_def is not None:
+            try:
+                _validate_tool_arguments(name, tool_def["inputSchema"], arguments)
+            except LocalMcpToolError as exc:
+                return _tool_result(exc.to_payload(), is_error=True)
 
         # Route any incidental prints inside SDK calls to stderr so stdout stays pure JSON-RPC.
         with contextlib.redirect_stdout(sys.stderr):
@@ -255,13 +716,15 @@ class LocalMcpServer:
                         granularity="summary",
                     )
                     summary_data["files"] = self._list_vault_files()
-                    return _tool_result(summary_data)
+                    return self._finalize_result(summary_data)
                 if canonical_name == "local_query_csv_vault":
-                    return _tool_result(
+                    return self._finalize_result(
                         self._query_csv_vault(
                             repo_name=arguments.get("repo_name"),
                             days=arguments.get("days", 90),
                             granularity=arguments.get("granularity", "daily"),
+                            limit=arguments.get("limit"),
+                            cursor=arguments.get("cursor"),
                         )
                     )
                 if canonical_name == "local_fetch_traffic":
@@ -290,7 +753,7 @@ class LocalMcpServer:
                                 "truncated": False,
                             },
                         }
-                    return _tool_result(payload)
+                    return self._finalize_result(payload)
                 if canonical_name == "local_sync_archive":
                     token = _require_env_token()
                     repo_name = arguments.get("repo_name")
@@ -307,7 +770,7 @@ class LocalMcpServer:
                         output_mode=str(arguments.get("output_mode") or "monthly"),
                         public_only=bool(arguments.get("public_only", True)),
                     )
-                    return _tool_result(
+                    return self._finalize_result(
                         {
                             "synced_rows": rows,
                             "data_dir": str(self.data_dir),
@@ -330,7 +793,7 @@ class LocalMcpServer:
                     current_stars = safe_int(last_pt.get("stars", last_pt.get("total", 0)))
                     milestones = [10, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000]
                     next_milestone = next((m for m in milestones if m > current_stars), current_stars + 10000)
-                    return _tool_result(
+                    return self._finalize_result(
                         {
                             "repo": f"{owner}/{repo}",
                             "current_stars": current_stars,
@@ -346,7 +809,7 @@ class LocalMcpServer:
                         }
                     )
                 if canonical_name == "analyze_local_repo":
-                    return _tool_result(
+                    return self._finalize_result(
                         local_analyze_repo(
                             path=arguments.get("path") or ".",
                             days=int(arguments.get("days", 90)),
@@ -355,10 +818,40 @@ class LocalMcpServer:
                             bucket_filter=str(arguments.get("bucket_filter") or "source_code"),
                             profile_mode=str(arguments.get("profile_mode") or "auto"),
                             response_format=str(arguments.get("response_format") or "concise"),
+                            allowed_root=self._get_allowed_root(),
+                        )
+                    )
+                if canonical_name == "local_gate_check":
+                    return self._finalize_result(
+                        local_gate_check(
+                            path=arguments.get("path") or ".",
+                            base_ref=arguments.get("base_ref"),
+                            head_ref=arguments.get("head_ref"),
+                            files=arguments.get("files"),
+                            staged=bool(arguments.get("staged", False)),
+                            mode=arguments.get("mode"),
+                            allowed_root=self._get_allowed_root(),
+                        )
+                    )
+                if canonical_name == "local_release_check":
+                    return self._finalize_result(
+                        local_release_check(
+                            path=arguments.get("path") or ".",
+                            since_tag=arguments.get("since_tag"),
+                            allowed_root=self._get_allowed_root(),
+                        )
+                    )
+                if canonical_name == "local_repo_audit":
+                    return self._finalize_result(
+                        local_repo_audit(
+                            path=arguments.get("path") or ".",
+                            days=int(arguments.get("days", 90)),
+                            include_mermaid=bool(arguments.get("include_mermaid", False)),
+                            allowed_root=self._get_allowed_root(),
                         )
                     )
                 if canonical_name == "local_build_widget_embed":
-                    return _tool_result(self._build_widget_embed(**arguments))
+                    return self._finalize_result(self._build_widget_embed(**arguments))
                 if canonical_name == "local_build_widget_batch":
                     batch_res = self._build_widget_batch(**arguments)
                     text_override: Optional[str] = None
@@ -372,11 +865,24 @@ class LocalMcpServer:
                                 "Errors: " + json.dumps(batch_res["errors"], separators=(",", ":"))
                             )
                         text_override = "\n".join(lines)
-                    return _tool_result(batch_res, text_override=text_override)
+                    return self._finalize_result(batch_res, text_override=text_override)
+            except LocalMcpToolError as exc:
+                return _tool_result(exc.to_payload(), is_error=True)
+            except ValueError as exc:
+                msg = str(exc)
+                code = (
+                    "path_outside_workspace"
+                    if "outside the allowed local workspace" in msg.lower()
+                    else "invalid_input"
+                )
+                wrapped = LocalMcpToolError(msg, code=code)
+                return _tool_result(wrapped.to_payload(), is_error=True)
             except Exception as exc:
-                return _tool_result({"error": str(exc)}, is_error=True)
+                wrapped = LocalMcpToolError(str(exc), code="tool_execution_error")
+                return _tool_result(wrapped.to_payload(), is_error=True)
 
-        return _tool_result({"error": f"Unknown tool: {name}"}, is_error=True)
+        err = LocalMcpToolError(f"Unknown tool: {name}", code="unknown_tool")
+        return _tool_result(err.to_payload(), is_error=True)
 
     def handle_message(self, msg: Any) -> Optional[dict[str, Any]]:
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or "method" not in msg:
@@ -405,9 +911,9 @@ class LocalMcpServer:
                     "serverInfo": {"name": "gitlytics", "version": __version__},
                     "instructions": (
                         "Local Gitlytics MCP server: query offline CSV vaults with local_vault_summary "
-                        "or local_query_csv_vault, analyze local Git checkouts or run pre-edit risk checks "
-                        "offline with analyze_local_repo, and generate multiple README badges in 1 call "
-                        "via local_build_widget_batch."
+                        "or local_query_csv_vault, run offline pure-Git intelligence with analyze_local_repo, "
+                        "local_gate_check, local_release_check, and local_repo_audit, and generate multiple "
+                        "README badges in 1 call via local_build_widget_batch."
                     ),
                 },
             }
@@ -417,19 +923,49 @@ class LocalMcpServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": LOCAL_TOOL_DEFINITIONS}}
         if method == "tools/call":
             tool_name = str(params.get("name") or "")
-            tool_args = params.get("arguments") or {}
+            raw_args = params.get("arguments")
+            tool_args = {} if raw_args is None else raw_args
             if tool_name not in LOCAL_TOOL_BY_NAME and tool_name != "local_analyze_repo":
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32602, "message": f"Unknown tool: {tool_name}"},
-                }
+                matches = difflib.get_close_matches(
+                    tool_name, sorted(LOCAL_TOOL_BY_NAME.keys()), n=1, cutoff=0.6
+                )
+                if matches:
+                    suggestion = f"Did you mean '{matches[0]}'?"
+                    err_obj: dict[str, Any] = {
+                        "code": -32602,
+                        "message": f"Unknown tool: {tool_name} ({suggestion})",
+                        "data": {
+                            "code": "unknown_tool",
+                            "error_code": "unknown_tool",
+                            "suggestion": suggestion,
+                        },
+                    }
+                else:
+                    err_obj = {"code": -32602, "message": f"Unknown tool: {tool_name}"}
+                return {"jsonrpc": "2.0", "id": req_id, "error": err_obj}
             return {"jsonrpc": "2.0", "id": req_id, "result": self.call_tool(tool_name, tool_args)}
         if method == "resources/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": LOCAL_RESOURCE_DEFINITIONS}}
         if method == "resources/read":
             uri = str(params.get("uri") or "")
-            res = self._read_resource(uri)
+            try:
+                res = self._read_resource(uri)
+            except LocalMcpToolError as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": exc.message,
+                        "data": exc.to_payload(),
+                    },
+                }
+            except ValueError as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": str(exc)},
+                }
             if res is None:
                 return {
                     "jsonrpc": "2.0",
@@ -460,6 +996,9 @@ def run_stdio_server(
     data_dir: str = "./data",
     api_base: str = "https://api.gitlytics.dev",
     *,
+    readonly: bool = False,
+    lockdown: bool = False,
+    allowed_root: Optional[str | Path] = None,
     stdin: Optional[TextIO] = None,
     stdout: Optional[TextIO] = None,
 ) -> None:
@@ -467,7 +1006,13 @@ def run_stdio_server(
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
     in_stream = stdin or sys.stdin
     out_stream = stdout or sys.stdout
-    server = LocalMcpServer(data_dir=data_dir, api_base=api_base)
+    server = LocalMcpServer(
+        data_dir=data_dir,
+        api_base=api_base,
+        readonly=readonly,
+        lockdown=lockdown,
+        allowed_root=allowed_root,
+    )
 
     for raw_line in in_stream:
         line = raw_line.strip()
@@ -514,6 +1059,8 @@ __all__ = [
     "LOCAL_TOOL_ALLOWED_ARGS",
     "LOCAL_TOOL_BY_NAME",
     "LOCAL_TOOL_DEFINITIONS",
+    "LOCKDOWN_REDACTED_MARKER",
+    "LocalMcpToolError",
     "MAX_LOCAL_WIDGET_BATCH_SIZE",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "LocalMcpServer",

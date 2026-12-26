@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+from .payloads import _require_pandas
+
 
 def _col_sum(frame, col: str) -> int:
     """Sum a column cleanly even when values arrive as formatted strings or inf/NaN."""
-    import pandas as pd
+    pd = _require_pandas()
 
     if col not in frame.columns:
         return 0
@@ -24,7 +26,7 @@ def _col_sum(frame, col: str) -> int:
 
 def _col_last(frame, col: str) -> int:
     """Return the latest finite integer value from a column, or 0 if empty."""
-    import pandas as pd
+    pd = _require_pandas()
 
     if col not in frame.columns:
         return 0
@@ -41,7 +43,7 @@ def _col_last(frame, col: str) -> int:
 
 def print_repo_table(df) -> None:
     """Print an aligned ASCII summary table of repository traffic to stdout."""
-    import pandas as pd
+    pd = _require_pandas()
 
     if df.empty:
         print("No data to display.")

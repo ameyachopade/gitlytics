@@ -10,6 +10,7 @@ from typing import Any
 
 from .architecture import new_import_cycles
 from .classifier import classify_author, classify_file_bucket
+from .codeowners import CodeownerRule, parse_codeowners, resolve_codeowners_for_path
 from .models import RepoRule, RiskGateResult, RiskLevel, SeverityLevel, TemporalCouplingPair
 
 _MAX_RULES_FILE_BYTES = 64 * 1024
@@ -689,8 +690,28 @@ def evaluate_change_risk(
     deny_new_cycles: bool = False,
     forbidden_imports: Sequence[Mapping[str, Any]] = (),
     code_guard: Mapping[str, Any] | None = None,
+    codeowners_content: str | None = None,
 ) -> RiskGateResult:
     """Evaluate pre-edit / pre-commit behavioral risk for a set of target files."""
+    cg_rules: Mapping[str, Any] = {}
+    if isinstance(code_guard, Mapping):
+        raw_cg_rules = code_guard.get("rules")
+        if isinstance(raw_cg_rules, Mapping):
+            cg_rules = raw_cg_rules
+
+    min_coupling_ratio = 0.70
+    raw_min_coupling = cg_rules.get("min_coupling_pct")
+    if raw_min_coupling is not None and not isinstance(raw_min_coupling, bool):
+        try:
+            parsed_min = float(raw_min_coupling)
+        except (TypeError, ValueError):
+            parsed_min = -1.0
+        if isinstance(raw_min_coupling, float) and 0.0 < parsed_min <= 1.0:
+            min_coupling_ratio = parsed_min
+        elif parsed_min > 0.0:
+            min_coupling_ratio = min(parsed_min, 100.0) / 100.0
+
+    require_codeowners_on_hotspots = bool(cg_rules.get("require_codeowners_on_hotspots"))
     normalized_targets: list[str] = []
     seen_targets: set[str] = set()
     for raw in target_files:
@@ -883,6 +904,68 @@ def evaluate_change_risk(
                 }
             )
 
+    # Enforce code_guard.rules.require_codeowners_on_hotspots when enabled.
+    if require_codeowners_on_hotspots and hotspot_matches:
+        co_rules: list[CodeownerRule] = []
+        raw_co_text = (
+            codeowners_content
+            if codeowners_content is not None
+            else (
+                ownership.get("codeowners_content")
+                if isinstance(ownership.get("codeowners_content"), str)
+                else None
+            )
+        )
+        if raw_co_text:
+            co_rules, _ = parse_codeowners(raw_co_text)
+        elif isinstance(ownership.get("codeowners_rules"), Sequence):
+            co_rules = [
+                r for r in ownership["codeowners_rules"] if isinstance(r, CodeownerRule)
+            ]
+
+        co_by_file_raw = ownership.get("codeowners_by_file")
+        co_by_file: dict[str, Sequence[str]] = (
+            {
+                _normalize_rel_path(str(k)): v
+                for k, v in co_by_file_raw.items()
+                if isinstance(v, Sequence) and not isinstance(v, (str, bytes))
+            }
+            if isinstance(co_by_file_raw, Mapping)
+            else {}
+        )
+
+        unowned_hotspots: list[str] = []
+        for profile in hotspot_matches:
+            hs_path = profile["file"]
+            fo_entry = file_ownership_index.get(hs_path) or {}
+            fo_owners = fo_entry.get("codeowners")
+            has_fo_owners = (
+                isinstance(fo_owners, Sequence)
+                and not isinstance(fo_owners, (str, bytes))
+                and len(fo_owners) > 0
+            )
+            has_map_owners = bool(co_by_file.get(hs_path))
+            has_rule_owners = bool(resolve_codeowners_for_path(hs_path, co_rules)) if co_rules else False
+            if not (has_fo_owners or has_map_owners or has_rule_owners):
+                unowned_hotspots.append(hs_path)
+
+        if unowned_hotspots:
+            matched_rules.append(
+                {
+                    "id": "require_codeowners_on_hotspots",
+                    "title": "Require CODEOWNERS on hotspots",
+                    "pattern": "require_codeowners_on_hotspots",
+                    "severity": "high",
+                    "blocking": True,
+                    "message": (
+                        "Touched hotspot file(s) lack a CODEOWNERS entry: "
+                        + ", ".join(unowned_hotspots[:5])
+                        + "."
+                    ),
+                    "matched_files": unowned_hotspots,
+                }
+            )
+
     # Suggest active, non-bot human reviewers (target file owners first, then active repo contributors).
     active_contributors: dict[str, dict[str, Any]] = {}
     for contrib in ownership.get("contributors") or ():
@@ -972,7 +1055,9 @@ def evaluate_change_risk(
 
     # Compute overall risk level.
     has_high_rule = any(r["severity"] in ("critical", "high") for r in matched_rules)
-    has_strong_missing_coupling = any(m["coupling_ratio"] >= 0.70 for m in missing_cochange_files)
+    has_strong_missing_coupling = any(
+        m["coupling_ratio"] >= min_coupling_ratio for m in missing_cochange_files
+    )
     ci_failing = bool(ci_head_status and ci_head_status.lower() == "failing")
 
     if (

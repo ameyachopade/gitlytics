@@ -10,11 +10,18 @@ import os
 import posixpath
 import re
 import subprocess
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from gitlytics._version import __version__
+from gitlytics.intelligence._git_runner import (
+    read_blobs_by_sha_size_bounded,
+    read_blobs_size_bounded,
+    run_git_bytes,
+    validate_git_ref,
+)
 from gitlytics.intelligence.local_git import analyze_local_repo
 from gitlytics.intelligence.risk_gate import (
     evaluate_change_risk,
@@ -68,24 +75,13 @@ def _run_git_bytes(
     check: bool = True,
 ) -> subprocess.CompletedProcess[bytes]:
     """Execute a read-only Git subprocess in binary mode without a shell."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo_dir), *args],
-            shell=False,
-            input=stdin_bytes,
-            capture_output=True,
-            timeout=_GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except FileNotFoundError as exc:
-        raise RuntimeError("git executable not found on PATH.") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("git command timed out while inspecting repository.") from exc
-
-    if check and proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
-        raise ValueError(err or f"git {' '.join(args)} failed with exit code {proc.returncode}.")
-    return proc
+    return run_git_bytes(
+        repo_dir,
+        args,
+        stdin_bytes=stdin_bytes,
+        check=check,
+        timeout=_GIT_TIMEOUT_SECONDS,
+    )
 
 
 def _resolve_repo_root(cwd: str | Path = ".") -> Path:
@@ -98,14 +94,7 @@ def _resolve_repo_root(cwd: str | Path = ".") -> Path:
 
 
 def _validate_ref_syntax(ref: str) -> str:
-    cleaned = (ref or "").strip()
-    if (
-        not cleaned
-        or cleaned.startswith("-")
-        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
-    ):
-        raise ValueError(f"Invalid Git ref: {ref!r}.")
-    return cleaned
+    return validate_git_ref(ref)
 
 
 def _resolve_commit_ref(repo_dir: Path, ref: str, *, required: bool = True) -> str | None:
@@ -160,30 +149,14 @@ def _parse_nul_paths(raw: bytes) -> list[str]:
 
 
 def _read_blobs_batch(repo_dir: Path, entries: Sequence[tuple[str, str]]) -> dict[str, str]:
-    """Read multiple Git blob SHAs in one binary-safe `git cat-file --batch` call."""
-    if not entries:
-        return {}
-    limited = list(entries[:_MAX_SOURCE_FILES])
-    stdin_payload = b"\n".join(sha.encode("ascii") for _, sha in limited) + b"\n"
-    proc = _run_git_bytes(repo_dir, ["cat-file", "--batch"], stdin_bytes=stdin_payload)
-    out = proc.stdout
-    pos = 0
-    contents: dict[str, str] = {}
-    for rel_path, _ in limited:
-        nl = out.find(b"\n", pos)
-        if nl == -1:
-            break
-        header = out[pos:nl].decode("ascii", errors="replace")
-        pos = nl + 1
-        parts = header.split()
-        if len(parts) < 3 or parts[1] == "missing":
-            continue
-        size = int(parts[2])
-        blob = out[pos : pos + size]
-        pos += size + 1
-        if size <= _MAX_SOURCE_BYTES:
-            contents[rel_path] = blob.decode("utf-8", errors="replace")
-    return contents
+    """Read multiple Git blob SHAs after pre-filtering sizes with `cat-file --batch-check`."""
+    return read_blobs_by_sha_size_bounded(
+        repo_dir,
+        entries,
+        max_blob_bytes=_MAX_SOURCE_BYTES,
+        max_files=_MAX_SOURCE_FILES,
+        timeout=_GIT_TIMEOUT_SECONDS,
+    )
 
 
 def _read_policy_from_index(repo_dir: Path) -> dict[str, Any]:
@@ -195,32 +168,6 @@ def _read_policy_from_index(repo_dir: Path) -> dict[str, Any]:
     )
     if proc.returncode != 0 or not proc.stdout:
         return parse_repo_config("")
-    found: dict[str, tuple[str, str]] = {}
-    for chunk in proc.stdout.split(b"\x00"):
-        if not chunk or b"\t" not in chunk:
-            continue
-        meta_b, path_b = chunk.split(b"\t", 1)
-        meta = meta_b.decode("ascii", errors="replace").split()
-        path = _normalize_path(path_b.decode("utf-8", errors="replace"))
-        if len(meta) >= 3 and meta[0] != "120000" and path not in found:
-            found[path] = (meta[0], meta[1])
-    for candidate in (".gitlytics.yml", ".gitlytics.yaml"):
-        if candidate in found:
-            blob_proc = _run_git_bytes(repo_dir, ["cat-file", "blob", found[candidate][1]], check=False)
-            if blob_proc.returncode == 0 and len(blob_proc.stdout) <= _MAX_POLICY_BYTES:
-                return parse_repo_config(blob_proc.stdout.decode("utf-8", errors="replace"))
-    return parse_repo_config("")
-
-
-def _read_policy_from_commit(repo_dir: Path, commit_sha: str) -> dict[str, Any]:
-    """Read `.gitlytics.yml` / `.gitlytics.yaml` strictly from a specific commit tree."""
-    proc = _run_git_bytes(
-        repo_dir,
-        ["ls-tree", "-z", commit_sha, "--", ".gitlytics.yml", ".gitlytics.yaml"],
-        check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout:
-        return parse_repo_config("")
     found: dict[str, str] = {}
     for chunk in proc.stdout.split(b"\x00"):
         if not chunk or b"\t" not in chunk:
@@ -228,14 +175,107 @@ def _read_policy_from_commit(repo_dir: Path, commit_sha: str) -> dict[str, Any]:
         meta_b, path_b = chunk.split(b"\t", 1)
         meta = meta_b.decode("ascii", errors="replace").split()
         path = _normalize_path(path_b.decode("utf-8", errors="replace"))
-        if len(meta) >= 3 and meta[0] != "120000" and meta[1] == "blob":
-            found[path] = meta[2]
+        if len(meta) >= 3 and meta[0] != "120000" and path not in found:
+            found[path] = meta[1]
+    candidates = [(c, found[c]) for c in (".gitlytics.yml", ".gitlytics.yaml") if c in found]
+    blobs = read_blobs_by_sha_size_bounded(
+        repo_dir,
+        candidates,
+        max_blob_bytes=_MAX_POLICY_BYTES,
+        max_files=len(candidates),
+        timeout=_GIT_TIMEOUT_SECONDS,
+    )
     for candidate in (".gitlytics.yml", ".gitlytics.yaml"):
-        if candidate in found:
-            blob_proc = _run_git_bytes(repo_dir, ["cat-file", "blob", found[candidate]], check=False)
-            if blob_proc.returncode == 0 and len(blob_proc.stdout) <= _MAX_POLICY_BYTES:
-                return parse_repo_config(blob_proc.stdout.decode("utf-8", errors="replace"))
+        if candidate in blobs:
+            return parse_repo_config(blobs[candidate])
     return parse_repo_config("")
+
+
+def _read_policy_from_commit(repo_dir: Path, commit_sha: str) -> dict[str, Any]:
+    """Read `.gitlytics.yml` / `.gitlytics.yaml` strictly from a specific commit tree."""
+    blobs = read_blobs_size_bounded(
+        repo_dir,
+        commit_sha,
+        (".gitlytics.yml", ".gitlytics.yaml"),
+        max_blob_bytes=_MAX_POLICY_BYTES,
+        max_files=2,
+        timeout=_GIT_TIMEOUT_SECONDS,
+    )
+    for candidate in (".gitlytics.yml", ".gitlytics.yaml"):
+        if candidate in blobs:
+            return parse_repo_config(blobs[candidate])
+    return parse_repo_config("")
+
+
+_CODEOWNERS_CANDIDATES = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
+_POSIX_OS_ROOT_SYMLINKS = frozenset({"var", "tmp", "etc", "bin", "sbin", "lib", "lib64"})
+
+
+def _read_codeowners_from_index(repo_dir: Path) -> str | None:
+    """Read CODEOWNERS strictly from the Git index, skipping symlinks."""
+    proc = _run_git_bytes(
+        repo_dir,
+        ["ls-files", "--stage", "-z", "--", *_CODEOWNERS_CANDIDATES],
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    found: dict[str, str] = {}
+    for chunk in proc.stdout.split(b"\x00"):
+        if not chunk or b"\t" not in chunk:
+            continue
+        meta_b, path_b = chunk.split(b"\t", 1)
+        meta = meta_b.decode("ascii", errors="replace").split()
+        path = _normalize_path(path_b.decode("utf-8", errors="replace"))
+        if len(meta) >= 3 and meta[0] != "120000" and path not in found:
+            found[path] = meta[1]
+    candidates = [(c, found[c]) for c in _CODEOWNERS_CANDIDATES if c in found]
+    blobs = read_blobs_by_sha_size_bounded(
+        repo_dir,
+        candidates,
+        max_blob_bytes=_MAX_POLICY_BYTES,
+        max_files=len(candidates),
+        timeout=_GIT_TIMEOUT_SECONDS,
+    )
+    for candidate in _CODEOWNERS_CANDIDATES:
+        if candidate in blobs:
+            return blobs[candidate]
+    return None
+
+
+def _read_codeowners_from_commit(repo_dir: Path, commit_sha: str) -> str | None:
+    """Read CODEOWNERS strictly from a specific commit tree, skipping symlinks."""
+    blobs = read_blobs_size_bounded(
+        repo_dir,
+        commit_sha,
+        _CODEOWNERS_CANDIDATES,
+        max_blob_bytes=_MAX_POLICY_BYTES,
+        max_files=len(_CODEOWNERS_CANDIDATES),
+        timeout=_GIT_TIMEOUT_SECONDS,
+    )
+    for candidate in _CODEOWNERS_CANDIDATES:
+        if candidate in blobs:
+            return blobs[candidate]
+    return None
+
+
+def _read_codeowners_from_worktree(repo_dir: Path) -> str | None:
+    """Read CODEOWNERS from the local worktree without following symlinks outside repo_dir."""
+    root_resolved = repo_dir.resolve()
+    for candidate in _CODEOWNERS_CANDIDATES:
+        fpath = root_resolved / candidate
+        if not fpath.exists() or fpath.is_symlink() or not fpath.is_file():
+            continue
+        try:
+            resolved = fpath.resolve()
+            if not resolved.is_relative_to(root_resolved):
+                continue
+            if resolved.stat().st_size > _MAX_POLICY_BYTES:
+                continue
+            return resolved.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+    return None
 
 
 def _read_sources_from_index(repo_dir: Path) -> dict[str, str]:
@@ -257,22 +297,15 @@ def _read_sources_from_index(repo_dir: Path) -> dict[str, str]:
 
 
 def _read_sources_from_commit(repo_dir: Path, commit_sha: str) -> dict[str, str]:
-    proc = _run_git_bytes(repo_dir, ["ls-tree", "-r", "-z", commit_sha], check=False)
-    if proc.returncode != 0 or not proc.stdout:
-        return {}
-    entries: list[tuple[str, str]] = []
-    for chunk in proc.stdout.split(b"\x00"):
-        if not chunk or b"\t" not in chunk:
-            continue
-        meta_b, path_b = chunk.split(b"\t", 1)
-        meta = meta_b.decode("ascii", errors="replace").split()
-        if len(meta) < 3 or meta[0] == "120000" or meta[1] != "blob":
-            continue
-        rel_path = _normalize_path(path_b.decode("utf-8", errors="replace"))
-        if _is_analyzable_source(rel_path):
-            entries.append((rel_path, meta[2]))
-    entries.sort()
-    return _read_blobs_batch(repo_dir, entries)
+    return read_blobs_size_bounded(
+        repo_dir,
+        commit_sha,
+        None,
+        max_blob_bytes=_MAX_SOURCE_BYTES,
+        max_files=_MAX_SOURCE_FILES,
+        path_filter=_is_analyzable_source,
+        timeout=_GIT_TIMEOUT_SECONDS,
+    )
 
 
 def _read_sources_from_worktree(repo_dir: Path) -> dict[str, str]:
@@ -513,17 +546,112 @@ def render_gate_markdown(risk_payload: Mapping[str, Any], *, mode: str = "adviso
     return "\n".join(lines) + "\n"
 
 
-def _assert_no_symlink_components(target: Path, label: str, original_path: str) -> None:
-    """Reject symlinks on the target leaf or any existing parent directory component."""
-    if target.is_symlink():
+def _match_resolved_base(target: Path, base: Path) -> tuple[Path, tuple[str, ...]] | None:
+    """Return `(resolved_base, remaining_parts)` if a prefix of `target` matches `base`."""
+    base_expanded = base.expanduser()
+    try:
+        base_resolved = base_expanded.resolve()
+    except OSError:
+        base_resolved = base_expanded
+
+    for anchor in (base_expanded, base_resolved):
+        try:
+            rel = target.relative_to(anchor)
+            return base_resolved, rel.parts
+        except ValueError:
+            continue
+
+    parts = target.parts
+    if not parts:
+        return None
+    prefix = Path(parts[0])
+    for idx in range(len(parts)):
+        if idx > 0:
+            prefix = prefix / parts[idx]
+        try:
+            if prefix.is_symlink() and not _is_posix_os_root_symlink(prefix):
+                return None
+            if prefix.exists() and prefix.resolve() == base_resolved:
+                return base_resolved, parts[idx + 1 :]
+        except OSError:
+            continue
+    return None
+
+
+def _is_posix_os_root_symlink(path: Path) -> bool:
+    return (
+        os.name == "posix"
+        and path.parent == Path("/")
+        and path.name in _POSIX_OS_ROOT_SYMLINKS
+    )
+
+
+def _assert_no_symlink_components(
+    target: Path,
+    label: str,
+    original_path: str,
+    *,
+    base_root: Path | None = None,
+) -> None:
+    """Reject symlinks on the target leaf or components below the resolved trusted base root.
+
+    Checking components below a resolved base root avoids false positives on OS-level
+    ancestor symlinks such as macOS `/var -> /private/var` or `/tmp -> /private/tmp`
+    while still blocking symlinked directories or target leaves inside the output base.
+    """
+    abs_target = target if target.is_absolute() else (Path.cwd() / target)
+    if target.is_symlink() or abs_target.is_symlink():
         raise ValueError(f"Refusing to write {label} through symlink: {original_path}")
-    # Inspect relative prefix components when target is relative, or all existing parents.
-    check_path = target if target.is_absolute() else (Path.cwd() / target)
-    cur = check_path.parent
+
+    # Pick the deepest trusted root (cwd, optional base_root, runner/system temp)
+    # containing abs_target; relative targets stay anchored to Path.cwd(), matching
+    # how mkdir() and os.open() resolve them.
+    trusted_roots: list[Path] = [Path.cwd(), Path(tempfile.gettempdir())]
+    if base_root is not None:
+        trusted_roots.append(base_root)
+    for env_name in ("RUNNER_TEMP", "GITHUB_WORKSPACE", "TMPDIR"):
+        raw_env = (os.environ.get(env_name) or "").strip()
+        if raw_env:
+            trusted_roots.append(Path(raw_env))
+
+    best_match: tuple[Path, tuple[str, ...]] | None = None
+    for candidate in trusted_roots:
+        matched = _match_resolved_base(abs_target, candidate)
+        if matched is not None and (
+            best_match is None or len(matched[1]) < len(best_match[1])
+        ):
+            best_match = matched
+
+    if best_match is not None:
+        anchor_base, rel_parts = best_match
+        cur = anchor_base
+        last_idx = len(rel_parts) - 1
+        for idx, part in enumerate(rel_parts):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                cur = cur.parent
+                if cur.is_symlink() and not _is_posix_os_root_symlink(cur):
+                    raise ValueError(
+                        f"Refusing to write {label} through symlinked directory: {original_path}"
+                    )
+                continue
+            cur = cur / part
+            if cur.is_symlink():
+                if idx == last_idx:
+                    raise ValueError(f"Refusing to write {label} through symlink: {original_path}")
+                raise ValueError(
+                    f"Refusing to write {label} through symlinked directory: {original_path}"
+                )
+        return
+
+    # Fallback for arbitrary absolute paths outside trusted roots: reject any symlinked
+    # parent except known top-level POSIX OS root symlinks (/var, /tmp, /etc).
+    cur = abs_target.parent
     checked: set[Path] = set()
     while cur not in checked:
         checked.add(cur)
-        if cur.is_symlink():
+        if cur.is_symlink() and not _is_posix_os_root_symlink(cur):
             raise ValueError(f"Refusing to write {label} through symlinked directory: {original_path}")
         if cur.parent == cur:
             break
@@ -531,20 +659,21 @@ def _assert_no_symlink_components(target: Path, label: str, original_path: str) 
 
 
 def _open_nofollow(target: Path, flags: int):
-    import os
-
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(target), flags | nofollow, 0o644)
     return os.fdopen(fd, "a" if (flags & os.O_APPEND) else "w", encoding="utf-8")
 
 
-def _append_step_summary(path: str, markdown: str) -> None:
-    import os
-
+def _append_step_summary(
+    path: str,
+    markdown: str,
+    *,
+    base_root: Path | None = None,
+) -> None:
     target = Path(path)
-    _assert_no_symlink_components(target, "step summary", path)
+    _assert_no_symlink_components(target, "step summary", path, base_root=base_root)
     target.parent.mkdir(parents=True, exist_ok=True)
-    _assert_no_symlink_components(target, "step summary", path)
+    _assert_no_symlink_components(target, "step summary", path, base_root=base_root)
     needs_leading_newline = False
     if target.exists():
         try:
@@ -559,14 +688,17 @@ def _append_step_summary(path: str, markdown: str) -> None:
         handle.write(markdown)
 
 
-def _write_sarif(path: str, risk_payload: Mapping[str, Any]) -> None:
-    import os
-
+def _write_sarif(
+    path: str,
+    risk_payload: Mapping[str, Any],
+    *,
+    base_root: Path | None = None,
+) -> None:
     report = build_sarif_report(risk_payload, tool_version=__version__)
     target = Path(path)
-    _assert_no_symlink_components(target, "SARIF report", path)
+    _assert_no_symlink_components(target, "SARIF report", path, base_root=base_root)
     target.parent.mkdir(parents=True, exist_ok=True)
-    _assert_no_symlink_components(target, "SARIF report", path)
+    _assert_no_symlink_components(target, "SARIF report", path, base_root=base_root)
     with _open_nofollow(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC) as handle:
         handle.write(json.dumps(report, indent=2) + "\n")
 
@@ -581,6 +713,7 @@ def execute_gate(
     mode: str | None = None,
     sarif_out: str | None = None,
     step_summary: str | None = None,
+    allow_env_step_summary: bool = True,
 ) -> tuple[int, dict[str, Any], str]:
     """Run local behavioral, rule, and static-import change risk evaluation."""
     if mode is not None and mode not in ("advisory", "blocking"):
@@ -711,6 +844,19 @@ def execute_gate(
         )
     )
 
+    code_guard = config.get("code_guard") if isinstance(config.get("code_guard"), Mapping) else {}
+    cg_rules = code_guard.get("rules") if isinstance(code_guard.get("rules"), Mapping) else {}
+    codeowners_content: str | None = None
+    if bool(cg_rules.get("require_codeowners_on_hotspots")):
+        if snapshot_kind == "staged":
+            codeowners_content = _read_codeowners_from_index(toplevel)
+        elif snapshot_kind == "commit":
+            co_ref = resolved_base if resolved_base is not None else resolved_head
+            if co_ref is not None:
+                codeowners_content = _read_codeowners_from_commit(toplevel, co_ref)
+        else:
+            codeowners_content = _read_codeowners_from_worktree(toplevel)
+
     risk_result = evaluate_change_risk(
         target_files,
         hotspots=report.get("hotspots") or [],
@@ -723,8 +869,9 @@ def execute_gate(
         base_import_edges=base_edges,
         deny_new_cycles=bool(config["deny_new_cycles"]),
         forbidden_imports=config["forbidden_imports"],
+        code_guard=code_guard,
+        codeowners_content=codeowners_content,
     )
-    code_guard = config.get("code_guard") if isinstance(config.get("code_guard"), Mapping) else {}
     pr_gate = code_guard.get("pr_gate") if isinstance(code_guard.get("pr_gate"), Mapping) else {}
     configured_mode = pr_gate.get("mode") if pr_gate.get("mode") in ("advisory", "blocking") else None
     effective_mode = mode if mode is not None else (configured_mode or "advisory")
@@ -740,10 +887,14 @@ def execute_gate(
 
     markdown = render_gate_markdown(risk_payload, mode=effective_mode)
     if sarif_out:
-        _write_sarif(sarif_out, risk_payload)
-    summary_target = step_summary or os.environ.get("GITHUB_STEP_SUMMARY") or None
+        _write_sarif(sarif_out, risk_payload, base_root=toplevel)
+    summary_target = (
+        step_summary
+        or (os.environ.get("GITHUB_STEP_SUMMARY") if allow_env_step_summary else None)
+        or None
+    )
     if summary_target:
-        _append_step_summary(summary_target, markdown)
+        _append_step_summary(summary_target, markdown, base_root=toplevel)
 
     exit_code = 1 if (effective_mode == "blocking" and should_block(risk_payload)) else 0
     return exit_code, risk_payload, markdown

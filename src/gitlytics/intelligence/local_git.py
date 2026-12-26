@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ._git_runner import run_git_text
 from .classifier import classify_author, classify_file_bucket, detect_profile_mode
 from .diff_metrics import analyze_local_diff_maintainability
 from .hotspots import (
@@ -63,26 +64,7 @@ def _normalize_numstat_path(raw_path: str) -> str:
 
 def _run_git(repo_dir: Path, args: list[str]) -> str:
     """Execute a read-only git command safely without invoking a shell."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo_dir), *args],
-            shell=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except FileNotFoundError as exc:
-        raise RuntimeError("git executable not found on PATH.") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("git command timed out while inspecting repository.") from exc
-
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        raise ValueError(err or f"git {' '.join(args)} failed with exit code {proc.returncode}.")
-    return proc.stdout
+    return run_git_text(repo_dir, args, timeout=_GIT_TIMEOUT_SECONDS)
 
 
 def _has_head_commit(repo_dir: Path) -> bool:
@@ -127,13 +109,11 @@ def _resolve_repo_root(repo_path: str | Path, allowed_root: Path | None) -> Path
             if not Path(raw).is_absolute()
             else Path(raw).expanduser().resolve()
         )
-        # Normalize and verify prefix containment explicitly so path traversal
-        # cannot escape allowed_root on any platform.
-        root_norm = os.path.normpath(str(root_resolved))
-        cand_norm = os.path.normpath(str(candidate_raw))
-        if cand_norm != root_norm and not cand_norm.startswith(root_norm + os.sep):
+        # Verify containment via Path.is_relative_to() so filesystem and drive
+        # roots (such as "/" or "D:\\") work without double-separator bugs.
+        if candidate_raw != root_resolved and not candidate_raw.is_relative_to(root_resolved):
             raise ValueError("Requested path is outside the allowed local workspace directory.")
-        candidate = Path(cand_norm)
+        candidate = candidate_raw
     else:
         candidate = Path(raw).expanduser().resolve()
 
