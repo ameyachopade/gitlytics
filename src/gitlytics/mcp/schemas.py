@@ -104,6 +104,41 @@ LOCAL_EMBED_PARAM_KEYS = frozenset(
         "format",
     }
 )
+LOCAL_WIDGET_BATCH_ONLY_KEYS = frozenset(
+    {"items", "defaults", "layout", "on_error", "include_items"}
+)
+LOCAL_WIDGET_SINGLE_ONLY_KEYS = LOCAL_EMBED_PARAM_KEYS - {"format"}
+
+LOCAL_TOOLSETS: dict[str, tuple[str, ...]] = {
+    "vault": (
+        "local_vault_summary",
+        "local_query_csv_vault",
+        "local_fetch_traffic",
+        "local_sync_archive",
+        "local_star_history",
+    ),
+    "git": (
+        "local_repo_analyze",
+        "local_gate_check",
+        "local_release_check",
+        "local_repo_audit",
+    ),
+    "widgets": ("local_widget_embed",),
+}
+VALID_LOCAL_TOOLSET_NAMES = frozenset({"all", *LOCAL_TOOLSETS.keys()})
+
+# Silent backward-compatible legacy aliases resolved before policy and schema checks.
+LOCAL_LEGACY_TOOL_ALIASES: dict[str, str] = {
+    "local_build_widget_embed": "local_widget_embed",
+    "local_build_widget_batch": "local_widget_embed",
+    "analyze_local_repo": "local_repo_analyze",
+    "local_analyze_repo": "local_repo_analyze",
+}
+
+
+def resolve_local_tool_name(name: str) -> str:
+    """Resolve a legacy local MCP tool alias to its canonical local_* tool name."""
+    return LOCAL_LEGACY_TOOL_ALIASES.get(name, name)
 
 _LOCAL_WIDGET_KINDS_ENUM = sorted(VALID_WIDGET_KINDS)
 
@@ -144,6 +179,36 @@ _LOCAL_WIDGET_EMBED_PROPERTIES: dict[str, Any] = {
     "alt_text": {"type": "string"},
     "href": {"type": "string"},
     "format": {"type": "string", "enum": ["all", "markdown", "html", "picture", "url"]},
+}
+
+_LOCAL_WIDGET_EMBED_MERGED_PROPERTIES: dict[str, Any] = {
+    **_LOCAL_WIDGET_EMBED_PROPERTIES,
+    "defaults": {"type": "object", "additionalProperties": True},
+    "items": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": MAX_LOCAL_WIDGET_BATCH_SIZE,
+        "items": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "kind": {"type": "string", "enum": _LOCAL_WIDGET_KINDS_ENUM},
+            },
+            "required": ["kind"],
+            "additionalProperties": True,
+        },
+    },
+    "layout": {
+        "type": "string",
+        "enum": ["none", "inline_markdown", "centered_html"],
+        "default": "none",
+    },
+    "on_error": {
+        "type": "string",
+        "enum": ["partial", "fail_fast"],
+        "default": "partial",
+    },
+    "include_items": {"type": "boolean", "default": True},
 }
 
 LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -343,40 +408,7 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "local_build_widget_embed",
-        "title": "Build Gitlytics Widget Embed URL",
-        "description": (
-            "Validate and build hosted Gitlytics SVG card, badge, logo, or chart embeds "
-            "(supports dual light/dark <picture> and clickable href). For 2+ badges, prefer local_build_widget_batch."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": _LOCAL_WIDGET_EMBED_PROPERTIES,
-            "required": ["kind"],
-            "additionalProperties": False,
-        },
-        "outputSchema": {
-            "type": "object",
-            "properties": {
-                "kind": {"type": "string"},
-                "url": {"type": "string"},
-                "markdown": {"type": "string"},
-                "html": {"type": "string"},
-                "dual_theme_picture_html": {"type": ["string", "null"]},
-                "href": {"type": "string"},
-            },
-            "required": ["kind", "url"],
-            "additionalProperties": True,
-        },
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
-    },
-    {
-        "name": "analyze_local_repo",
+        "name": "local_repo_analyze",
         "title": "Analyze Local Git Repository Offline",
         "description": (
             "Run pure-Git local analysis (commit velocity, contributor share, bus factor, "
@@ -454,41 +486,28 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "local_build_widget_batch",
-        "title": "Build Batch of Gitlytics Widget Embeds",
+        "name": "local_widget_embed",
+        "title": "Build Gitlytics Widget Embed(s)",
         "description": (
-            "Validate and generate up to 30 Gitlytics badges, cards, logos, or charts in 1 call "
-            "with shared defaults, layout assembly, and partial error recovery."
+            "Validate and build hosted Gitlytics SVG cards, badges, logos, or charts "
+            "(supports dual light/dark <picture> and clickable href). Pass single widget "
+            "arguments (kind, username/owner/repo/slug, theme, variant) or items (1 to 30 "
+            "widget specs with shared defaults, layout assembly, and partial error recovery)."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "defaults": {"type": "object", "additionalProperties": True},
-                "items": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": MAX_LOCAL_WIDGET_BATCH_SIZE,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string"},
-                            "kind": {"type": "string", "enum": _LOCAL_WIDGET_KINDS_ENUM},
-                        },
-                        "required": ["kind"],
-                        "additionalProperties": True,
-                    },
-                },
-                "format": {"type": "string", "enum": ["all", "markdown", "html", "picture", "url"], "default": "markdown"},
-                "layout": {"type": "string", "enum": ["none", "inline_markdown", "centered_html"], "default": "none"},
-                "on_error": {"type": "string", "enum": ["partial", "fail_fast"], "default": "partial"},
-                "include_items": {"type": "boolean", "default": True},
-            },
-            "required": ["items"],
+            "properties": _LOCAL_WIDGET_EMBED_MERGED_PROPERTIES,
             "additionalProperties": False,
         },
         "outputSchema": {
             "type": "object",
             "properties": {
+                "kind": {"type": "string"},
+                "url": {"type": "string"},
+                "markdown": {"type": "string"},
+                "html": {"type": "string"},
+                "dual_theme_picture_html": {"type": ["string", "null"]},
+                "href": {"type": "string"},
                 "requested": {"type": "integer"},
                 "succeeded": {"type": "integer"},
                 "failed": {"type": "integer"},
@@ -498,7 +517,6 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "items": {"type": "array", "items": {"type": "object"}},
                 "combined_snippet": {"type": "string"},
             },
-            "required": ["requested", "succeeded", "failed", "errors"],
             "additionalProperties": True,
         },
         "annotations": {
@@ -733,7 +751,7 @@ LOCAL_PROMPT_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "create_badge_row",
         "title": "Create README Badge Row",
-        "description": "Generate a cohesive row of Gitlytics badges in a single local_build_widget_batch call.",
+        "description": "Generate a cohesive row of Gitlytics badges in a single local_widget_embed call.",
         "arguments": [
             {"name": "owner", "description": "GitHub repository owner.", "required": True},
             {"name": "repo", "description": "GitHub repository name.", "required": True},
@@ -763,11 +781,15 @@ LOCAL_PROMPT_DEFINITIONS: list[dict[str, Any]] = [
 __all__ = [
     "LOCAL_BATCH_DEFAULT_KEYS",
     "LOCAL_EMBED_PARAM_KEYS",
+    "LOCAL_LEGACY_TOOL_ALIASES",
     "LOCAL_PROMPT_DEFINITIONS",
     "LOCAL_RESOURCE_DEFINITIONS",
+    "LOCAL_TOOLSETS",
     "LOCAL_TOOL_ALLOWED_ARGS",
     "LOCAL_TOOL_BY_NAME",
     "LOCAL_TOOL_DEFINITIONS",
+    "LOCAL_WIDGET_BATCH_ONLY_KEYS",
+    "LOCAL_WIDGET_SINGLE_ONLY_KEYS",
     "LocalMcpToolError",
     "MAX_LOCAL_WIDGET_BATCH_SIZE",
     "MAX_VAULT_PAGE_LIMIT",
@@ -775,8 +797,10 @@ __all__ = [
     "VALID_BATCH_LAYOUTS",
     "VALID_BUCKET_FILTERS",
     "VALID_GRANULARITIES",
+    "VALID_LOCAL_TOOLSET_NAMES",
     "VALID_OUTPUT_FORMATS",
     "VALID_PROFILE_MODES",
     "VALID_RESPONSE_FORMATS",
     "VALID_WIDGET_KINDS",
+    "resolve_local_tool_name",
 ]

@@ -640,6 +640,8 @@ def main(argv=None) -> None:
                 api_base=args.api_base,
                 readonly=bool(getattr(args, "readonly", False)),
                 lockdown=bool(getattr(args, "lockdown", False)),
+                toolsets=getattr(args, "toolsets", None),
+                exclude_tools=getattr(args, "exclude_tools", None),
             )
         except ValueError as exc:
             _err(f"Error: {exc}")

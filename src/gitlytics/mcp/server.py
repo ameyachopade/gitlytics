@@ -26,7 +26,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional, TextIO
+from typing import Any, Optional, Sequence, TextIO
 from urllib.parse import parse_qs, urlsplit
 
 from gitlytics._version import __version__
@@ -42,13 +42,19 @@ from .intelligence_tools import (
     read_local_policy_resource,
 )
 from .schemas import (
+    LOCAL_LEGACY_TOOL_ALIASES,
     LOCAL_PROMPT_DEFINITIONS,
     LOCAL_RESOURCE_DEFINITIONS,
+    LOCAL_TOOLSETS,
     LOCAL_TOOL_ALLOWED_ARGS,
     LOCAL_TOOL_BY_NAME,
     LOCAL_TOOL_DEFINITIONS,
+    LOCAL_WIDGET_BATCH_ONLY_KEYS,
+    LOCAL_WIDGET_SINGLE_ONLY_KEYS,
     MAX_LOCAL_WIDGET_BATCH_SIZE,
+    VALID_LOCAL_TOOLSET_NAMES,
     LocalMcpToolError,
+    resolve_local_tool_name,
 )
 from .vault_tools import (
     aggregate_weekly_rows as _aggregate_weekly_rows,
@@ -448,6 +454,92 @@ def _tool_result(
     return out
 
 
+def _parse_csv_or_sequence(
+    raw: str | Sequence[str],
+    *,
+    param_name: str,
+) -> list[str]:
+    """Parse a comma-separated string or sequence of strings into stripped non-empty tokens."""
+    if isinstance(raw, str):
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        items: list[str] = []
+        for entry in raw:
+            if not isinstance(entry, str):
+                raise ValueError(f"{param_name} entries must be strings.")
+            cleaned = entry.strip()
+            if cleaned:
+                items.append(cleaned)
+        return items
+    raise ValueError(f"{param_name} must be a comma-separated string or sequence of strings.")
+
+
+def resolve_local_enabled_tools(
+    *,
+    toolsets: Optional[str | Sequence[str]] = None,
+    exclude_tools: Optional[str | Sequence[str]] = None,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Resolve enabled canonical local_* tools from toolsets and exclude_tools controls.
+
+    Precedence:
+    - Explicit CLI/constructor values override GITLYTICS_MCP_TOOLSETS / GITLYTICS_MCP_EXCLUDE_TOOLS.
+    - Omitted toolsets defaults to "all" (all 10 canonical tools).
+    - Invalid or explicitly empty toolset values fail fast with ValueError.
+    - exclude_tools always wins over toolsets (resolving legacy aliases too).
+    """
+    valid_display = ", ".join(sorted(VALID_LOCAL_TOOLSET_NAMES))
+
+    if toolsets is None:
+        env_toolsets = os.environ.get("GITLYTICS_MCP_TOOLSETS")
+        raw_toolsets: Optional[str | Sequence[str]] = (
+            None if (env_toolsets is None or not env_toolsets.strip()) else env_toolsets
+        )
+        toolsets_param = "GITLYTICS_MCP_TOOLSETS"
+    else:
+        raw_toolsets = toolsets
+        toolsets_param = "toolsets"
+
+    if raw_toolsets is None:
+        active_toolsets = frozenset(LOCAL_TOOLSETS.keys())
+    else:
+        parsed_ts = [
+            t.lower()
+            for t in _parse_csv_or_sequence(raw_toolsets, param_name=toolsets_param)
+        ]
+        if not parsed_ts:
+            raise ValueError(
+                f"{toolsets_param} must specify at least one valid toolset. "
+                f"Valid toolsets: {valid_display}."
+            )
+        invalid = sorted(set(parsed_ts) - VALID_LOCAL_TOOLSET_NAMES)
+        if invalid:
+            raise ValueError(
+                f"Invalid MCP toolset(s): {invalid}. Valid toolsets: {valid_display}."
+            )
+        active_toolsets = (
+            frozenset(LOCAL_TOOLSETS.keys()) if "all" in parsed_ts else frozenset(parsed_ts)
+        )
+
+    if exclude_tools is None:
+        env_exclude = os.environ.get("GITLYTICS_MCP_EXCLUDE_TOOLS")
+        raw_excluded = (
+            _parse_csv_or_sequence(env_exclude, param_name="GITLYTICS_MCP_EXCLUDE_TOOLS")
+            if env_exclude and env_exclude.strip()
+            else []
+        )
+    else:
+        raw_excluded = _parse_csv_or_sequence(exclude_tools, param_name="exclude_tools")
+
+    excluded = frozenset(resolve_local_tool_name(name.lower()) for name in raw_excluded)
+    toolset_tools = {
+        tool_name
+        for ts_name in active_toolsets
+        for tool_name in LOCAL_TOOLSETS[ts_name]
+    }
+    enabled = frozenset(toolset_tools - excluded)
+    return enabled, active_toolsets, excluded
+
+
 class LocalMcpServer:
     """In-process JSON-RPC 2.0 dispatcher for local stdio `gitlytics mcp`."""
 
@@ -459,6 +551,8 @@ class LocalMcpServer:
         readonly: bool = False,
         lockdown: bool = False,
         allowed_root: Optional[str | Path] = None,
+        toolsets: Optional[str | Sequence[str]] = None,
+        exclude_tools: Optional[str | Sequence[str]] = None,
     ):
         self.data_dir = Path(data_dir).expanduser().resolve()
         cleaned_base = (api_base or "https://api.gitlytics.dev").strip().rstrip("/")
@@ -470,6 +564,17 @@ class LocalMcpServer:
         self._explicit_allowed_root: Optional[Path] = (
             Path(allowed_root).expanduser().resolve() if allowed_root is not None else None
         )
+        self.enabled_tools, self.active_toolsets, self.excluded_tools = (
+            resolve_local_enabled_tools(
+                toolsets=toolsets,
+                exclude_tools=exclude_tools,
+            )
+        )
+
+    def _listed_tools(self) -> list[dict[str, Any]]:
+        return [
+            tool for tool in LOCAL_TOOL_DEFINITIONS if tool["name"] in self.enabled_tools
+        ]
 
     def _get_allowed_root(self) -> Path:
         if self._explicit_allowed_root is not None:
@@ -611,7 +716,7 @@ class LocalMcpServer:
             theme = _validate_slug("theme", args.get("theme") or "gitlytics-dark")
             text = (
                 f"Build a unified Gitlytics badge row for {owner}/{repo}.\n"
-                f"Call local_build_widget_batch once with defaults={{owner: '{owner}', repo: '{repo}', theme: '{theme}', variant: 'clay'}}, "
+                f"Call local_widget_embed once with defaults={{owner: '{owner}', repo: '{repo}', theme: '{theme}', variant: 'clay'}}, "
                 "layout='inline_markdown', and items for live_badge (views, clones, stars) plus stack tech_badges."
             )
             return {
@@ -671,12 +776,11 @@ class LocalMcpServer:
             )
             return _tool_result(err.to_payload(), is_error=True)
 
-        canonical_name = "analyze_local_repo" if name == "local_analyze_repo" else name
+        canonical_name = resolve_local_tool_name(name)
         allowed = LOCAL_TOOL_ALLOWED_ARGS.get(canonical_name)
         if allowed is None:
-            matches = difflib.get_close_matches(
-                name, sorted(LOCAL_TOOL_BY_NAME.keys()), n=1, cutoff=0.6
-            )
+            search_pool = sorted(self.enabled_tools)
+            matches = difflib.get_close_matches(name, search_pool, n=1, cutoff=0.6) if search_pool else []
             suggestion = f"Did you mean '{matches[0]}'?" if matches else None
             err = LocalMcpToolError(
                 f"Unknown tool: {name}",
@@ -685,18 +789,34 @@ class LocalMcpServer:
             )
             return _tool_result(err.to_payload(), is_error=True)
 
-        unknown = sorted(set(arguments.keys()) - allowed)
-        if unknown:
-            err = _build_unknown_args_error(name, unknown, allowed)
-            return _tool_result(err.to_payload(), is_error=True)
-
-        # Enforce --readonly policy BEFORE touching tokens, disk, or network.
+        # Enforce --readonly and toolset/exclude policies BEFORE argument inspection,
+        # disk access, or network calls so disabled tools cannot be probed or bypassed.
         if self.readonly and _is_mutating_tool(canonical_name):
             err = LocalMcpToolError(
                 f"Tool '{canonical_name}' is blocked in --readonly mode.",
                 code="readonly_blocked",
                 suggestion="Restart `gitlytics mcp` without `--readonly` to allow mutating operations.",
             )
+            return _tool_result(err.to_payload(), is_error=True)
+
+        if canonical_name not in self.enabled_tools:
+            if canonical_name in self.excluded_tools:
+                reason = f"Tool '{canonical_name}' is disabled by --exclude-tools."
+                suggestion = (
+                    f"Remove '{canonical_name}' from --exclude-tools / GITLYTICS_MCP_EXCLUDE_TOOLS to enable it."
+                )
+            else:
+                active_str = ", ".join(sorted(self.active_toolsets))
+                reason = (
+                    f"Tool '{canonical_name}' is disabled under active toolsets ({active_str})."
+                )
+                suggestion = "Include its toolset via --toolsets (vault, git, widgets, or all)."
+            err = LocalMcpToolError(reason, code="tool_disabled", suggestion=suggestion)
+            return _tool_result(err.to_payload(), is_error=True)
+
+        unknown = sorted(set(arguments.keys()) - allowed)
+        if unknown:
+            err = _build_unknown_args_error(name, unknown, allowed)
             return _tool_result(err.to_payload(), is_error=True)
 
         # Enforce required arguments and strict JSON Schema types before tool execution.
@@ -808,7 +928,7 @@ class LocalMcpServer:
                             },
                         }
                     )
-                if canonical_name == "analyze_local_repo":
+                if canonical_name == "local_repo_analyze":
                     return self._finalize_result(
                         local_analyze_repo(
                             path=arguments.get("path") or ".",
@@ -850,22 +970,75 @@ class LocalMcpServer:
                             allowed_root=self._get_allowed_root(),
                         )
                     )
-                if canonical_name == "local_build_widget_embed":
-                    return self._finalize_result(self._build_widget_embed(**arguments))
-                if canonical_name == "local_build_widget_batch":
-                    batch_res = self._build_widget_batch(**arguments)
-                    text_override: Optional[str] = None
-                    if batch_res.get("combined_snippet"):
-                        lines = [
-                            f"Built {batch_res['succeeded']}/{batch_res['requested']} widgets.",
-                            batch_res["combined_snippet"],
-                        ]
-                        if batch_res.get("errors"):
-                            lines.append(
-                                "Errors: " + json.dumps(batch_res["errors"], separators=(",", ":"))
+                if canonical_name == "local_widget_embed":
+                    # Mode-pin legacy aliases so single/batch callers keep strict contracts.
+                    if name == "local_build_widget_embed":
+                        batch_only = sorted(LOCAL_WIDGET_BATCH_ONLY_KEYS & set(arguments.keys()))
+                        if batch_only:
+                            raise LocalMcpToolError(
+                                f"Unsupported batch parameter(s) {batch_only} for {name}.",
+                                code="invalid_arguments",
+                                suggestion="Use 'local_widget_embed' (with 'items') for batch embeds.",
                             )
-                        text_override = "\n".join(lines)
-                    return self._finalize_result(batch_res, text_override=text_override)
+                        if not arguments.get("kind"):
+                            raise LocalMcpToolError(
+                                f"Missing required argument 'kind' for {name}.",
+                                code="invalid_arguments",
+                                suggestion=f"Provide required parameter 'kind' when calling {name}.",
+                            )
+                        return self._finalize_result(self._build_widget_embed(**arguments))
+
+                    if name == "local_build_widget_batch":
+                        single_only = sorted(LOCAL_WIDGET_SINGLE_ONLY_KEYS & set(arguments.keys()))
+                        if single_only:
+                            raise LocalMcpToolError(
+                                f"Unsupported single-widget parameter(s) {single_only} for {name}.",
+                                code="invalid_arguments",
+                                suggestion="Place shared widget options inside 'defaults' or each entry of 'items'.",
+                            )
+                        if "items" not in arguments or arguments["items"] is None:
+                            raise LocalMcpToolError(
+                                f"Missing required argument 'items' for {name}.",
+                                code="invalid_arguments",
+                                suggestion=f"Provide required parameter 'items' (1 to 30 widget specs) when calling {name}.",
+                            )
+
+                    if "items" in arguments:
+                        single_only = sorted(LOCAL_WIDGET_SINGLE_ONLY_KEYS & set(arguments.keys()))
+                        if single_only:
+                            raise LocalMcpToolError(
+                                f"Cannot mix batch 'items' with single-widget parameter(s): {single_only}.",
+                                code="invalid_arguments",
+                                suggestion="Place shared widget options inside 'defaults' or each entry of 'items'.",
+                            )
+                        batch_res = self._build_widget_batch(**arguments)
+                        text_override: Optional[str] = None
+                        if batch_res.get("combined_snippet"):
+                            lines = [
+                                f"Built {batch_res['succeeded']}/{batch_res['requested']} widgets.",
+                                batch_res["combined_snippet"],
+                            ]
+                            if batch_res.get("errors"):
+                                lines.append(
+                                    "Errors: " + json.dumps(batch_res["errors"], separators=(",", ":"))
+                                )
+                            text_override = "\n".join(lines)
+                        return self._finalize_result(batch_res, text_override=text_override)
+
+                    batch_only = sorted(LOCAL_WIDGET_BATCH_ONLY_KEYS & set(arguments.keys()))
+                    if batch_only:
+                        raise LocalMcpToolError(
+                            f"Batch parameter(s) {batch_only} require 'items' for {name}.",
+                            code="invalid_arguments",
+                            suggestion="Provide 'items' (1 to 30 widget specs) when using batch options.",
+                        )
+                    if not arguments.get("kind"):
+                        raise LocalMcpToolError(
+                            f"Missing required argument 'kind' or 'items' for {name}.",
+                            code="invalid_arguments",
+                            suggestion="Pass 'kind' for a single widget or 'items' for a batch of 1 to 30 widgets.",
+                        )
+                    return self._finalize_result(self._build_widget_embed(**arguments))
             except LocalMcpToolError as exc:
                 return _tool_result(exc.to_payload(), is_error=True)
             except ValueError as exc:
@@ -911,24 +1084,24 @@ class LocalMcpServer:
                     "serverInfo": {"name": "gitlytics", "version": __version__},
                     "instructions": (
                         "Local Gitlytics MCP server: query offline CSV vaults with local_vault_summary "
-                        "or local_query_csv_vault, run offline pure-Git intelligence with analyze_local_repo, "
-                        "local_gate_check, local_release_check, and local_repo_audit, and generate multiple "
-                        "README badges in 1 call via local_build_widget_batch."
+                        "or local_query_csv_vault, run offline pure-Git intelligence with local_repo_analyze, "
+                        "local_gate_check, local_release_check, and local_repo_audit, and generate single or "
+                        "batch README widgets in 1 call via local_widget_embed."
                     ),
                 },
             }
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": LOCAL_TOOL_DEFINITIONS}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self._listed_tools()}}
         if method == "tools/call":
             tool_name = str(params.get("name") or "")
             raw_args = params.get("arguments")
             tool_args = {} if raw_args is None else raw_args
-            if tool_name not in LOCAL_TOOL_BY_NAME and tool_name != "local_analyze_repo":
-                matches = difflib.get_close_matches(
-                    tool_name, sorted(LOCAL_TOOL_BY_NAME.keys()), n=1, cutoff=0.6
-                )
+            canonical_tool = resolve_local_tool_name(tool_name)
+            if canonical_tool not in LOCAL_TOOL_BY_NAME:
+                search_pool = sorted(self.enabled_tools)
+                matches = difflib.get_close_matches(tool_name, search_pool, n=1, cutoff=0.6) if search_pool else []
                 if matches:
                     suggestion = f"Did you mean '{matches[0]}'?"
                     err_obj: dict[str, Any] = {
@@ -999,6 +1172,8 @@ def run_stdio_server(
     readonly: bool = False,
     lockdown: bool = False,
     allowed_root: Optional[str | Path] = None,
+    toolsets: Optional[str | Sequence[str]] = None,
+    exclude_tools: Optional[str | Sequence[str]] = None,
     stdin: Optional[TextIO] = None,
     stdout: Optional[TextIO] = None,
 ) -> None:
@@ -1012,6 +1187,8 @@ def run_stdio_server(
         readonly=readonly,
         lockdown=lockdown,
         allowed_root=allowed_root,
+        toolsets=toolsets,
+        exclude_tools=exclude_tools,
     )
 
     for raw_line in in_stream:
@@ -1054,8 +1231,10 @@ def run_stdio_server(
 
 __all__ = [
     "DEFAULT_PROTOCOL_VERSION",
+    "LOCAL_LEGACY_TOOL_ALIASES",
     "LOCAL_PROMPT_DEFINITIONS",
     "LOCAL_RESOURCE_DEFINITIONS",
+    "LOCAL_TOOLSETS",
     "LOCAL_TOOL_ALLOWED_ARGS",
     "LOCAL_TOOL_BY_NAME",
     "LOCAL_TOOL_DEFINITIONS",
@@ -1063,6 +1242,7 @@ __all__ = [
     "LocalMcpToolError",
     "MAX_LOCAL_WIDGET_BATCH_SIZE",
     "SUPPORTED_PROTOCOL_VERSIONS",
+    "VALID_LOCAL_TOOLSET_NAMES",
     "LocalMcpServer",
     "_aggregate_weekly_rows",
     "_csv_archive_may_overlap_cutoff",
@@ -1071,5 +1251,7 @@ __all__ = [
     "_validate_color",
     "_validate_href",
     "_validate_safe_text",
+    "resolve_local_enabled_tools",
+    "resolve_local_tool_name",
     "run_stdio_server",
 ]

@@ -27,7 +27,7 @@ def _create_local_repo(repo_dir):
 
 
 def test_no_local_mcp_tool_exposes_token_parameter():
-    assert len(LOCAL_TOOL_DEFINITIONS) == 11
+    assert len(LOCAL_TOOL_DEFINITIONS) == 10
     for tool in LOCAL_TOOL_DEFINITIONS:
         props = tool["inputSchema"].get("properties", {})
         assert "token" not in props
@@ -56,7 +56,7 @@ def test_analyze_local_repo_mcp_returns_evidence_findings(tmp_path, monkeypatch)
 
 def test_analyze_local_repo_description_mentions_evidence():
     tool = next(
-        tool for tool in LOCAL_TOOL_DEFINITIONS if tool["name"] == "analyze_local_repo"
+        tool for tool in LOCAL_TOOL_DEFINITIONS if tool["name"] == "local_repo_analyze"
     )
 
     assert "per-file contributors" in tool["description"]
@@ -124,7 +124,7 @@ def test_stdio_transport_emits_pure_jsonrpc_and_handles_initialize_and_list(tmp_
     init_resp = json.loads(lines[0])
     list_resp = json.loads(lines[1])
     assert init_resp["result"]["serverInfo"]["name"] == "gitlytics"
-    assert len(list_resp["result"]["tools"]) == 11
+    assert len(list_resp["result"]["tools"]) == 10
 
 
 def test_cli_parser_accepts_mcp_subcommand():
@@ -236,4 +236,4 @@ def test_local_vault_granularity_pruning_summary_resources_prompts_and_batch(tmp
     assert [r["id"] for r in batch_resp] == [10, 11, 12, 13]
     assert len(batch_resp[0]["result"]["resources"]) == 5
     assert len(batch_resp[2]["result"]["prompts"]) == 4
-    assert "local_build_widget_batch" in batch_resp[3]["result"]["messages"][0]["content"]["text"]
+    assert "local_widget_embed" in batch_resp[3]["result"]["messages"][0]["content"]["text"]

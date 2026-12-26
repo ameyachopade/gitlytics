@@ -141,7 +141,7 @@ def test_core_and_cli_flows_succeed_with_pandas_and_numpy_blocked(tmp_path: Path
     assert payload["doctor_files"] == 1
     assert payload["report_has_md"] is True
     assert payload["analysis_repo"] == "sample-repo"
-    assert payload["mcp_tool_count"] >= 11
+    assert payload["mcp_tool_count"] == 10
     assert "agent_readiness" in payload["audit_sections"]
 
 

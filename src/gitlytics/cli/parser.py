@@ -356,6 +356,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Redact untrusted commit messages, branch names, author names, and policy free-text from MCP outputs.",
     )
+    mcp_parser.add_argument(
+        "--toolsets",
+        default=None,
+        help=(
+            "Comma-separated MCP toolsets to expose: all, vault, git, widgets "
+            "(overrides GITLYTICS_MCP_TOOLSETS; default: all)."
+        ),
+    )
+    mcp_parser.add_argument(
+        "--exclude-tools",
+        default=None,
+        help=(
+            "Comma-separated MCP tool names to disable "
+            "(overrides GITLYTICS_MCP_EXCLUDE_TOOLS; wins over --toolsets)."
+        ),
+    )
 
     # Pre-release readiness gate and exported-symbol breaking-change check.
     release_parser = subparsers.add_parser(

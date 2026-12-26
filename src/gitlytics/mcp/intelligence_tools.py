@@ -459,10 +459,14 @@ def read_local_codeowners_resource(
     }
 
 
+local_repo_analyze = local_analyze_repo
+
+
 __all__ = [
     "local_analyze_repo",
     "local_gate_check",
     "local_release_check",
+    "local_repo_analyze",
     "local_repo_audit",
     "read_local_agent_readiness_resource",
     "read_local_codeowners_resource",
