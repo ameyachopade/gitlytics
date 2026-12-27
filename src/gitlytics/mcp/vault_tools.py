@@ -4,6 +4,11 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+import hmac
+import json
 import logging
 import re
 import threading
@@ -14,11 +19,13 @@ from typing import Any, Callable, Optional
 
 from gitlytics.io.rows import is_nullish, read_csv_rows, safe_int
 
-from .schemas import VALID_GRANULARITIES
+from .schemas import MAX_VAULT_PAGE_LIMIT, VALID_GRANULARITIES, LocalMcpToolError
 
 logger = logging.getLogger(__name__)
 
 _CSV_FILE_RE = re.compile(r"^traffic_(\d{4})(?:-(\d{2}))?\.csv$")
+_MAX_CURSOR_LEN = 256
+_DEFAULT_CURSOR_PAGE_LIMIT = 100
 _VAULT_CSV_CACHE_MAX = 128
 _VAULT_CSV_CACHE: "OrderedDict[str, tuple[int, int, list[str], list[dict[str, Any]]]]" = (
     OrderedDict()
@@ -121,19 +128,164 @@ def list_vault_files(data_dir: Path) -> list[dict[str, Any]]:
     return files
 
 
+def _cursor_checksum(
+    granularity: str,
+    offset: int,
+    *,
+    repo_filter: Optional[str] = None,
+    days: int = 90,
+) -> str:
+    scope_repo = (repo_filter or "").strip().lower()
+    raw = f"v1:{granularity}:{offset}:{scope_repo}:{int(days)}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def encode_vault_cursor(
+    offset: int,
+    *,
+    granularity: str,
+    repo_filter: Optional[str] = None,
+    days: int = 90,
+) -> str:
+    """Encode an opaque, checksummed cursor token bound to query parameters."""
+    payload = {
+        "v": 1,
+        "o": int(offset),
+        "g": granularity,
+        "c": _cursor_checksum(
+            granularity,
+            int(offset),
+            repo_filter=repo_filter,
+            days=days,
+        ),
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def decode_vault_cursor(
+    cursor: Any,
+    *,
+    expected_granularity: str,
+    total_items: int,
+    expected_repo_filter: Optional[str] = None,
+    expected_days: int = 90,
+) -> int:
+    """Validate and decode a pagination cursor, raising LocalMcpToolError on any defect."""
+    invalid_suggestion = (
+        "Omit 'cursor' to start from the first page, or pass the exact 'next_cursor' "
+        "returned by the previous response for the same query parameters."
+    )
+    if not isinstance(cursor, str) or not cursor.strip() or len(cursor) > _MAX_CURSOR_LEN:
+        raise LocalMcpToolError(
+            "Invalid pagination cursor.",
+            code="invalid_cursor",
+            suggestion=invalid_suggestion,
+        )
+    cleaned = cursor.strip()
+    try:
+        decoded_bytes = base64.urlsafe_b64decode(cleaned.encode("ascii"))
+        parsed = json.loads(decoded_bytes.decode("utf-8"))
+    except (UnicodeEncodeError, UnicodeDecodeError, binascii.Error, ValueError, json.JSONDecodeError) as exc:
+        raise LocalMcpToolError(
+            "Malformed pagination cursor.",
+            code="invalid_cursor",
+            suggestion=invalid_suggestion,
+        ) from exc
+
+    if not isinstance(parsed, dict) or set(parsed.keys()) != {"v", "o", "g", "c"}:
+        raise LocalMcpToolError(
+            "Malformed pagination cursor structure.",
+            code="invalid_cursor",
+            suggestion=invalid_suggestion,
+        )
+    version = parsed.get("v")
+    offset = parsed.get("o")
+    gran = parsed.get("g")
+    checksum = parsed.get("c")
+    if (
+        isinstance(version, bool)
+        or version != 1
+        or isinstance(offset, bool)
+        or not isinstance(offset, int)
+        or offset < 0
+        or not isinstance(gran, str)
+        or not isinstance(checksum, str)
+    ):
+        raise LocalMcpToolError(
+            "Invalid pagination cursor fields.",
+            code="invalid_cursor",
+            suggestion=invalid_suggestion,
+        )
+    if gran != expected_granularity:
+        raise LocalMcpToolError(
+            f"Pagination cursor was issued for granularity '{gran}', not '{expected_granularity}'.",
+            code="invalid_cursor",
+            suggestion=invalid_suggestion,
+        )
+    expected_checksum = _cursor_checksum(
+        gran,
+        offset,
+        repo_filter=expected_repo_filter,
+        days=expected_days,
+    )
+    if not hmac.compare_digest(checksum, expected_checksum):
+        raise LocalMcpToolError(
+            "Pagination cursor does not match the current query parameters or checksum.",
+            code="invalid_cursor",
+            suggestion=invalid_suggestion,
+        )
+    if total_items <= 0 or offset >= total_items:
+        raise LocalMcpToolError(
+            "Pagination cursor offset is out of range for the current query result.",
+            code="invalid_cursor",
+            suggestion=invalid_suggestion,
+        )
+    return offset
+
+
+def _validate_page_limit(limit: Any) -> Optional[int]:
+    if limit is None:
+        return None
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise LocalMcpToolError(
+            f"limit must be an integer between 1 and {MAX_VAULT_PAGE_LIMIT}.",
+            code="invalid_arguments",
+            suggestion=f"Pass an integer limit in the range 1..{MAX_VAULT_PAGE_LIMIT}.",
+        )
+    if limit < 1 or limit > MAX_VAULT_PAGE_LIMIT:
+        raise LocalMcpToolError(
+            f"limit must be between 1 and {MAX_VAULT_PAGE_LIMIT} (got {limit}).",
+            code="invalid_arguments",
+            suggestion=f"Pass an integer limit in the range 1..{MAX_VAULT_PAGE_LIMIT}.",
+        )
+    return limit
+
+
 def query_csv_vault(
     data_dir: Path,
     *,
     repo_name: Optional[str] = None,
     days: int = 90,
     granularity: str = "daily",
+    limit: Optional[int] = None,
+    cursor: Optional[str] = None,
     validate_owner_repo_fn: Optional[Callable[[str, str], tuple[str, str]]] = None,
 ) -> dict[str, Any]:
     """Query historical GitHub traffic metrics from local traffic_*.csv archives offline."""
-    safe_days = max(1, min(int(days), 3650))
+    if isinstance(days, bool) or not isinstance(days, int):
+        raise LocalMcpToolError(
+            "days must be an integer between 1 and 3650.",
+            code="invalid_arguments",
+        )
+    safe_days = max(1, min(days, 3650))
     clean_granularity = (granularity or "daily").strip().lower()
     if clean_granularity not in VALID_GRANULARITIES:
-        raise ValueError(f"granularity must be one of {list(VALID_GRANULARITIES)}.")
+        raise LocalMcpToolError(
+            f"granularity must be one of {list(VALID_GRANULARITIES)}.",
+            code="invalid_arguments",
+        )
+    safe_limit = _validate_page_limit(limit)
 
     if repo_name:
         if validate_owner_repo_fn is None:
@@ -145,6 +297,14 @@ def query_csv_vault(
         repo_filter = None
 
     if not data_dir.exists() or not data_dir.is_dir():
+        if cursor is not None:
+            decode_vault_cursor(
+                cursor,
+                expected_granularity=clean_granularity,
+                total_items=0,
+                expected_repo_filter=repo_filter,
+                expected_days=safe_days,
+            )
         empty: dict[str, Any] = {
             "data_dir": str(data_dir),
             "files_read": 0,
@@ -153,6 +313,7 @@ def query_csv_vault(
             "granularity": clean_granularity,
             "repositories": [],
             "by_repo": [],
+            "next_cursor": None,
             "meta": {
                 "source": "local_csv_vault",
                 "window_days": safe_days,
@@ -160,6 +321,7 @@ def query_csv_vault(
                 "files_skipped": 0,
                 "row_count": 0,
                 "truncated": False,
+                "has_more": False,
             },
         }
         if clean_granularity == "daily":
@@ -199,6 +361,14 @@ def query_csv_vault(
             logger.warning("Skipping unreadable CSV %s: %s", entry.name, exc)
 
     if not all_rows:
+        if cursor is not None:
+            decode_vault_cursor(
+                cursor,
+                expected_granularity=clean_granularity,
+                total_items=0,
+                expected_repo_filter=repo_filter,
+                expected_days=safe_days,
+            )
         empty_res: dict[str, Any] = {
             "data_dir": str(data_dir),
             "files_read": files_read,
@@ -207,6 +377,7 @@ def query_csv_vault(
             "granularity": clean_granularity,
             "repositories": [],
             "by_repo": [],
+            "next_cursor": None,
             "meta": {
                 "source": "local_csv_vault",
                 "window_days": safe_days,
@@ -214,6 +385,7 @@ def query_csv_vault(
                 "files_skipped": files_skipped,
                 "row_count": 0,
                 "truncated": False,
+                "has_more": False,
             },
         }
         if clean_granularity == "daily":
@@ -234,9 +406,6 @@ def query_csv_vault(
             continue
         filtered.append(row)
 
-    if has_date and len(filtered) > 1:
-        filtered.sort(key=lambda r: str(r.get("date", "")))
-
     if repo_col and has_date:
         deduped_map: dict[tuple[str, str], dict[str, Any]] = {}
         for row in filtered:
@@ -244,7 +413,16 @@ def query_csv_vault(
             deduped_map[key] = row
         deduped = list(deduped_map.values())
     else:
-        deduped = filtered
+        deduped = list(filtered)
+
+    # Sort deterministically by (date, repo) so cursor pagination never drifts across pages.
+    if has_date or repo_col:
+        deduped.sort(
+            key=lambda r: (
+                str(r.get("date", "")) if has_date else "",
+                str(r.get(repo_col, "")) if repo_col else "",
+            )
+        )
 
     per_repo_totals: dict[str, dict[str, Any]] = {}
     total_views = 0
@@ -291,7 +469,83 @@ def query_csv_vault(
         "earliest_date": str(deduped[0].get("date", "")) if (deduped and has_date) else None,
         "latest_date": str(deduped[-1].get("date", "")) if (deduped and has_date) else None,
     }
-    truncated_rows = clean_granularity == "daily" and len(deduped) > 365
+    paginating = safe_limit is not None or cursor is not None
+    next_cursor: Optional[str] = None
+    truncated_rows = False
+    daily_page: Optional[list[dict[str, Any]]] = None
+    weekly_page: Optional[list[dict[str, Any]]] = None
+
+    if clean_granularity == "daily":
+        if paginating:
+            offset = (
+                decode_vault_cursor(
+                    cursor,
+                    expected_granularity="daily",
+                    total_items=len(deduped),
+                    expected_repo_filter=repo_filter,
+                    expected_days=safe_days,
+                )
+                if cursor is not None
+                else 0
+            )
+            page_size = safe_limit if safe_limit is not None else _DEFAULT_CURSOR_PAGE_LIMIT
+            sliced = deduped[offset : offset + page_size]
+            if offset + page_size < len(deduped):
+                next_cursor = encode_vault_cursor(
+                    offset + page_size,
+                    granularity="daily",
+                    repo_filter=repo_filter,
+                    days=safe_days,
+                )
+                truncated_rows = True
+            daily_page = [
+                {k: ("" if is_nullish(v) else v) for k, v in row.items()}
+                for row in sliced
+            ]
+        else:
+            truncated_rows = len(deduped) > 365
+            daily_page = [
+                {k: ("" if is_nullish(v) else v) for k, v in row.items()}
+                for row in deduped[-365:]
+            ]
+    elif clean_granularity == "weekly":
+        weekly_all = sorted(
+            aggregate_weekly_rows(deduped),
+            key=lambda b: str(b.get("week", "")),
+        )
+        if paginating:
+            offset = (
+                decode_vault_cursor(
+                    cursor,
+                    expected_granularity="weekly",
+                    total_items=len(weekly_all),
+                    expected_repo_filter=repo_filter,
+                    expected_days=safe_days,
+                )
+                if cursor is not None
+                else 0
+            )
+            page_size = safe_limit if safe_limit is not None else _DEFAULT_CURSOR_PAGE_LIMIT
+            weekly_page = weekly_all[offset : offset + page_size]
+            if offset + page_size < len(weekly_all):
+                next_cursor = encode_vault_cursor(
+                    offset + page_size,
+                    granularity="weekly",
+                    repo_filter=repo_filter,
+                    days=safe_days,
+                )
+                truncated_rows = True
+        else:
+            weekly_page = weekly_all
+    elif cursor is not None:
+        decode_vault_cursor(
+            cursor,
+            expected_granularity="summary",
+            total_items=0,
+            expected_repo_filter=repo_filter,
+            expected_days=safe_days,
+        )
+
     out: dict[str, Any] = {
         "data_dir": str(data_dir),
         "files_read": files_read,
@@ -301,6 +555,7 @@ def query_csv_vault(
         "repositories": repos_found,
         "summary": summary,
         "by_repo": by_repo,
+        "next_cursor": next_cursor,
         "meta": {
             "source": "local_csv_vault",
             "window_days": safe_days,
@@ -308,21 +563,21 @@ def query_csv_vault(
             "files_skipped": files_skipped,
             "row_count": len(deduped),
             "truncated": truncated_rows,
+            "has_more": next_cursor is not None,
         },
     }
-    if clean_granularity == "daily":
-        out["rows"] = [
-            {k: ("" if is_nullish(v) else v) for k, v in row.items()}
-            for row in deduped[-365:]
-        ]
-    elif clean_granularity == "weekly":
-        out["weekly"] = aggregate_weekly_rows(deduped)
+    if daily_page is not None:
+        out["rows"] = daily_page
+    elif weekly_page is not None:
+        out["weekly"] = weekly_page
     return out
 
 
 __all__ = [
     "aggregate_weekly_rows",
     "csv_archive_may_overlap_cutoff",
+    "decode_vault_cursor",
+    "encode_vault_cursor",
     "list_vault_files",
     "query_csv_vault",
     "read_vault_csv_cached",

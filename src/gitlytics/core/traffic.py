@@ -441,12 +441,13 @@ def fetch_traffic_data(
     public_only: bool = False,
 ):
     """Fetch traffic across one, selected, or all repositories into a tidy DataFrame."""
+    from gitlytics.io.payloads import _require_pandas
+
+    pd = _require_pandas()
     rows = fetch_traffic_rows(
         token,
         repo_names=repo_names,
         metrics=metrics,
         public_only=public_only,
     )
-    import pandas as pd
-
     return pd.DataFrame(rows) if rows else pd.DataFrame()

@@ -4,9 +4,37 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 MAX_LOCAL_WIDGET_BATCH_SIZE = 30
+MAX_VAULT_PAGE_LIMIT = 500
+
+
+class LocalMcpToolError(Exception):
+    """Structured error raised by local MCP tools with machine-readable code and optional hint."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        suggestion: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.suggestion = suggestion
+
+    def to_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "error": self.message,
+            "message": self.message,
+            "code": self.code,
+            "error_code": self.code,
+        }
+        if self.suggestion:
+            payload["suggestion"] = self.suggestion
+        return payload
 
 VALID_WIDGET_KINDS = frozenset(
     {
@@ -76,6 +104,41 @@ LOCAL_EMBED_PARAM_KEYS = frozenset(
         "format",
     }
 )
+LOCAL_WIDGET_BATCH_ONLY_KEYS = frozenset(
+    {"items", "defaults", "layout", "on_error", "include_items"}
+)
+LOCAL_WIDGET_SINGLE_ONLY_KEYS = LOCAL_EMBED_PARAM_KEYS - {"format"}
+
+LOCAL_TOOLSETS: dict[str, tuple[str, ...]] = {
+    "vault": (
+        "local_vault_summary",
+        "local_query_csv_vault",
+        "local_fetch_traffic",
+        "local_sync_archive",
+        "local_star_history",
+    ),
+    "git": (
+        "local_repo_analyze",
+        "local_gate_check",
+        "local_release_check",
+        "local_repo_audit",
+    ),
+    "widgets": ("local_widget_embed",),
+}
+VALID_LOCAL_TOOLSET_NAMES = frozenset({"all", *LOCAL_TOOLSETS.keys()})
+
+# Silent backward-compatible legacy aliases resolved before policy and schema checks.
+LOCAL_LEGACY_TOOL_ALIASES: dict[str, str] = {
+    "local_build_widget_embed": "local_widget_embed",
+    "local_build_widget_batch": "local_widget_embed",
+    "analyze_local_repo": "local_repo_analyze",
+    "local_analyze_repo": "local_repo_analyze",
+}
+
+
+def resolve_local_tool_name(name: str) -> str:
+    """Resolve a legacy local MCP tool alias to its canonical local_* tool name."""
+    return LOCAL_LEGACY_TOOL_ALIASES.get(name, name)
 
 _LOCAL_WIDGET_KINDS_ENUM = sorted(VALID_WIDGET_KINDS)
 
@@ -116,6 +179,36 @@ _LOCAL_WIDGET_EMBED_PROPERTIES: dict[str, Any] = {
     "alt_text": {"type": "string"},
     "href": {"type": "string"},
     "format": {"type": "string", "enum": ["all", "markdown", "html", "picture", "url"]},
+}
+
+_LOCAL_WIDGET_EMBED_MERGED_PROPERTIES: dict[str, Any] = {
+    **_LOCAL_WIDGET_EMBED_PROPERTIES,
+    "defaults": {"type": "object", "additionalProperties": True},
+    "items": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": MAX_LOCAL_WIDGET_BATCH_SIZE,
+        "items": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "kind": {"type": "string", "enum": _LOCAL_WIDGET_KINDS_ENUM},
+            },
+            "required": ["kind"],
+            "additionalProperties": True,
+        },
+    },
+    "layout": {
+        "type": "string",
+        "enum": ["none", "inline_markdown", "centered_html"],
+        "default": "none",
+    },
+    "on_error": {
+        "type": "string",
+        "enum": ["partial", "fail_fast"],
+        "default": "partial",
+    },
+    "include_items": {"type": "boolean", "default": True},
 }
 
 LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -174,6 +267,16 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": ["daily", "weekly", "summary"],
                     "default": "daily",
                 },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_VAULT_PAGE_LIMIT,
+                    "description": "Optional page size (1 to 500 rows/buckets per page).",
+                },
+                "cursor": {
+                    "type": "string",
+                    "description": "Opaque pagination cursor returned by a previous call's next_cursor.",
+                },
             },
             "additionalProperties": False,
         },
@@ -190,6 +293,7 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "by_repo": {"type": "array", "items": {"type": "object"}},
                 "rows": {"type": "array", "items": {"type": "object"}},
                 "weekly": {"type": "array", "items": {"type": "object"}},
+                "next_cursor": {"type": ["string", "null"]},
                 "meta": _META_OUTPUT_SCHEMA,
             },
             "additionalProperties": True,
@@ -304,40 +408,7 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "local_build_widget_embed",
-        "title": "Build Gitlytics Widget Embed URL",
-        "description": (
-            "Validate and build hosted Gitlytics SVG card, badge, logo, or chart embeds "
-            "(supports dual light/dark <picture> and clickable href). For 2+ badges, prefer local_build_widget_batch."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": _LOCAL_WIDGET_EMBED_PROPERTIES,
-            "required": ["kind"],
-            "additionalProperties": False,
-        },
-        "outputSchema": {
-            "type": "object",
-            "properties": {
-                "kind": {"type": "string"},
-                "url": {"type": "string"},
-                "markdown": {"type": "string"},
-                "html": {"type": "string"},
-                "dual_theme_picture_html": {"type": ["string", "null"]},
-                "href": {"type": "string"},
-            },
-            "required": ["kind", "url"],
-            "additionalProperties": True,
-        },
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "idempotentHint": True,
-            "openWorldHint": False,
-        },
-    },
-    {
-        "name": "analyze_local_repo",
+        "name": "local_repo_analyze",
         "title": "Analyze Local Git Repository Offline",
         "description": (
             "Run pure-Git local analysis (commit velocity, contributor share, bus factor, "
@@ -415,41 +486,28 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "local_build_widget_batch",
-        "title": "Build Batch of Gitlytics Widget Embeds",
+        "name": "local_widget_embed",
+        "title": "Build Gitlytics Widget Embed(s)",
         "description": (
-            "Validate and generate up to 30 Gitlytics badges, cards, logos, or charts in 1 call "
-            "with shared defaults, layout assembly, and partial error recovery."
+            "Validate and build hosted Gitlytics SVG cards, badges, logos, or charts "
+            "(supports dual light/dark <picture> and clickable href). Pass single widget "
+            "arguments (kind, username/owner/repo/slug, theme, variant) or items (1 to 30 "
+            "widget specs with shared defaults, layout assembly, and partial error recovery)."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "defaults": {"type": "object", "additionalProperties": True},
-                "items": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": MAX_LOCAL_WIDGET_BATCH_SIZE,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string"},
-                            "kind": {"type": "string", "enum": _LOCAL_WIDGET_KINDS_ENUM},
-                        },
-                        "required": ["kind"],
-                        "additionalProperties": True,
-                    },
-                },
-                "format": {"type": "string", "enum": ["all", "markdown", "html", "picture", "url"], "default": "markdown"},
-                "layout": {"type": "string", "enum": ["none", "inline_markdown", "centered_html"], "default": "none"},
-                "on_error": {"type": "string", "enum": ["partial", "fail_fast"], "default": "partial"},
-                "include_items": {"type": "boolean", "default": True},
-            },
-            "required": ["items"],
+            "properties": _LOCAL_WIDGET_EMBED_MERGED_PROPERTIES,
             "additionalProperties": False,
         },
         "outputSchema": {
             "type": "object",
             "properties": {
+                "kind": {"type": "string"},
+                "url": {"type": "string"},
+                "markdown": {"type": "string"},
+                "html": {"type": "string"},
+                "dual_theme_picture_html": {"type": ["string", "null"]},
+                "href": {"type": "string"},
                 "requested": {"type": "integer"},
                 "succeeded": {"type": "integer"},
                 "failed": {"type": "integer"},
@@ -459,7 +517,179 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "items": {"type": "array", "items": {"type": "object"}},
                 "combined_snippet": {"type": "string"},
             },
-            "required": ["requested", "succeeded", "failed", "errors"],
+            "additionalProperties": True,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "local_gate_check",
+        "title": "Run Local Pure-Git Change Risk Gate",
+        "description": (
+            "Evaluate pure-Git behavioral risk, .gitlytics.yml policy rules, CODEOWNERS "
+            "hotspot coverage, and static import cycles on staged, ref-diff, or explicit files "
+            "offline with zero network calls."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "default": ".",
+                    "description": "Local Git repository path inside the allowed workspace root.",
+                },
+                "base_ref": {
+                    "type": "string",
+                    "description": "Optional base Git ref to diff against.",
+                },
+                "head_ref": {
+                    "type": "string",
+                    "description": "Optional head Git ref to inspect (cannot be combined with staged).",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional repository-relative file paths to evaluate.",
+                },
+                "staged": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, inspect staged index changes against HEAD.",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["advisory", "blocking"],
+                    "description": "Optional gate mode override ('advisory' or 'blocking').",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_name": {"type": "string"},
+                "branch": {"type": "string"},
+                "mode": {"type": "string", "enum": ["advisory", "blocking"]},
+                "would_block": {"type": "boolean"},
+                "exit_code": {"type": "integer"},
+                "risk_level": {"type": "string", "enum": ["low", "medium", "high"]},
+                "target_files": {"type": "array", "items": {"type": "string"}},
+                "matched_rules": {"type": "array", "items": {"type": "object"}},
+                "missing_cochange_files": {"type": "array", "items": {"type": "object"}},
+                "suggested_reviewers": {"type": "array", "items": {"type": "object"}},
+                "guardrail_checks": {"type": "array", "items": {"type": "string"}},
+                "new_cycles": {"type": "array", "items": {"type": "array"}},
+                "confidence": {"type": "number"},
+                "meta": _META_OUTPUT_SCHEMA,
+            },
+            "required": ["repo_name", "mode", "would_block", "risk_level"],
+            "additionalProperties": True,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "local_release_check",
+        "title": "Run Local Pure-Git Release Readiness Check",
+        "description": (
+            "Evaluate offline pre-release readiness, exported Python and JS/TS symbol "
+            "breaking changes since a tag, hotspot overlap, and readiness verdict with zero "
+            "network calls."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "default": ".",
+                    "description": "Local Git repository path inside the allowed workspace root.",
+                },
+                "since_tag": {
+                    "type": "string",
+                    "description": "Optional base Git tag or ref (auto-detects latest tag if omitted).",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "score": {"type": "integer"},
+                "verdict": {"type": "string", "enum": ["ready", "caution", "hold"]},
+                "summary": {"type": "string"},
+                "since_tag": {"type": ["string", "null"]},
+                "base_sha": {"type": ["string", "null"]},
+                "head_sha": {"type": "string"},
+                "breaking_symbol_count": {"type": "integer"},
+                "breaking_symbols": {"type": "array", "items": {"type": "object"}},
+                "commit_count": {"type": "integer"},
+                "changed_files_count": {"type": "integer"},
+                "touched_hotspots": {"type": "array", "items": {"type": "object"}},
+                "checks": {"type": "array", "items": {"type": "object"}},
+                "release_notes_markdown": {"type": "string"},
+                "meta": _META_OUTPUT_SCHEMA,
+            },
+            "required": ["score", "verdict", "breaking_symbol_count"],
+            "additionalProperties": True,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "local_repo_audit",
+        "title": "Run Local Pure-Git Repository Audit",
+        "description": (
+            "Run a comprehensive offline pure-Git repository audit combining agent readiness, "
+            "CODEOWNERS drift, god-module detection, monorepo package graph, and AI durability "
+            "scorecard with zero network calls."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "default": ".",
+                    "description": "Local Git repository path inside the allowed workspace root.",
+                },
+                "days": {"type": "integer", "minimum": 1, "maximum": 3650, "default": 90},
+                "include_mermaid": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, include a Mermaid dependency diagram.",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_name": {"type": "string"},
+                "path": {"type": "string"},
+                "branch": {"type": "string"},
+                "days": {"type": "integer"},
+                "summary": {"type": "object", "additionalProperties": True},
+                "agent_readiness": {"type": "object", "additionalProperties": True},
+                "codeowners_drift": {"type": "object", "additionalProperties": True},
+                "god_modules": {"type": "array", "items": {"type": "object"}},
+                "monorepo_package_graph": {"type": "object", "additionalProperties": True},
+                "ai_durability": {"type": "object", "additionalProperties": True},
+                "import_cycles": {"type": "array", "items": {"type": "array"}},
+                "mermaid": {"type": "string"},
+                "meta": _META_OUTPUT_SCHEMA,
+            },
+            "required": ["repo_name", "summary", "agent_readiness"],
             "additionalProperties": True,
         },
         "annotations": {
@@ -489,6 +719,24 @@ LOCAL_RESOURCE_DEFINITIONS: list[dict[str, Any]] = [
         "description": "List of traffic_*.csv archive files inside data_dir with byte sizes.",
         "mimeType": "application/json",
     },
+    {
+        "uri": "gitlytics://local/policy",
+        "name": "Local Repository Policy (.gitlytics.yml)",
+        "description": "Parsed .gitlytics.yml risk-gate rules, forbidden imports, and code_guard settings for the workspace repo.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "gitlytics://local/agent-readiness",
+        "name": "Local Agent Readiness Checklist",
+        "description": "Deterministic 0-100 AI-agent readiness score, grade, and instruction-file checklist for the workspace repo.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "gitlytics://local/codeowners",
+        "name": "Local CODEOWNERS Rules",
+        "description": "Parsed CODEOWNERS path ownership rules for the workspace repository.",
+        "mimeType": "application/json",
+    },
 ]
 
 LOCAL_PROMPT_DEFINITIONS: list[dict[str, Any]] = [
@@ -503,11 +751,29 @@ LOCAL_PROMPT_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "create_badge_row",
         "title": "Create README Badge Row",
-        "description": "Generate a cohesive row of Gitlytics badges in a single local_build_widget_batch call.",
+        "description": "Generate a cohesive row of Gitlytics badges in a single local_widget_embed call.",
         "arguments": [
             {"name": "owner", "description": "GitHub repository owner.", "required": True},
             {"name": "repo", "description": "GitHub repository name.", "required": True},
             {"name": "theme", "description": "Gitlytics theme ID (default 'gitlytics-dark').", "required": False},
+        ],
+    },
+    {
+        "name": "pre_commit_guard",
+        "title": "Pre-Commit Behavioral Risk Guard",
+        "description": "Run local_gate_check and review repository policy and CODEOWNERS before committing staged changes.",
+        "arguments": [
+            {"name": "path", "description": "Local repository path inside the workspace (default '.').", "required": False},
+            {"name": "staged", "description": "Inspect staged changes when 'true' (default 'true').", "required": False},
+        ],
+    },
+    {
+        "name": "release_readiness_audit",
+        "title": "Pre-Release Readiness Audit",
+        "description": "Run local_release_check and local_repo_audit to verify breaking changes, agent readiness, and architecture health before tagging.",
+        "arguments": [
+            {"name": "path", "description": "Local repository path inside the workspace (default '.').", "required": False},
+            {"name": "since_tag", "description": "Optional base tag or ref to diff against HEAD.", "required": False},
         ],
     },
 ]
@@ -515,18 +781,26 @@ LOCAL_PROMPT_DEFINITIONS: list[dict[str, Any]] = [
 __all__ = [
     "LOCAL_BATCH_DEFAULT_KEYS",
     "LOCAL_EMBED_PARAM_KEYS",
+    "LOCAL_LEGACY_TOOL_ALIASES",
     "LOCAL_PROMPT_DEFINITIONS",
     "LOCAL_RESOURCE_DEFINITIONS",
+    "LOCAL_TOOLSETS",
     "LOCAL_TOOL_ALLOWED_ARGS",
     "LOCAL_TOOL_BY_NAME",
     "LOCAL_TOOL_DEFINITIONS",
+    "LOCAL_WIDGET_BATCH_ONLY_KEYS",
+    "LOCAL_WIDGET_SINGLE_ONLY_KEYS",
+    "LocalMcpToolError",
     "MAX_LOCAL_WIDGET_BATCH_SIZE",
+    "MAX_VAULT_PAGE_LIMIT",
     "VALID_BATCH_ERROR_MODES",
     "VALID_BATCH_LAYOUTS",
     "VALID_BUCKET_FILTERS",
     "VALID_GRANULARITIES",
+    "VALID_LOCAL_TOOLSET_NAMES",
     "VALID_OUTPUT_FORMATS",
     "VALID_PROFILE_MODES",
     "VALID_RESPONSE_FORMATS",
     "VALID_WIDGET_KINDS",
+    "resolve_local_tool_name",
 ]

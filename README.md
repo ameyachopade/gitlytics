@@ -116,7 +116,7 @@ The PyPI wheel (`gitlytics`) is strictly focused on **local intelligence, teleme
 | **Code Guard** (PR reviewer, blast radius, live traces, Fix PRs / direct commits) | **Cloud** (`dashboard.gitlytics.dev`) | GitHub / Google OAuth |
 | **Security Deep Scan & Delta Scan** (91-CWE SAST, secrets, OSV.dev, OpenSSF gates) | **Cloud** (`dashboard.gitlytics.dev`) | GitHub / Google OAuth |
 | **Triage Inbox** (high-risk PR filter, 1-click assignment, DORA metrics) | **Cloud** (`dashboard.gitlytics.dev`) | GitHub / Google OAuth |
-| **Remote MCP** (10 canonical tools, 4 MCP Apps, OAuth 2.1 + PKCE) | **Cloud** (`api.gitlytics.dev/mcp-oauth`) | OAuth 2.1 or `Bearer glt_live_...` |
+| **Remote MCP** (12 canonical tools, 5 toolsets, 4 MCP Apps, OAuth 2.1 + PKCE) | **Cloud** (`api.gitlytics.dev/mcp-oauth`) | OAuth 2.1 or `Bearer glt_live_...` |
 | **50 SVG/PNG Profile Cards, 200 Tech Badges, `used_by.svg`, `openssf.svg`** | **Cloud** (`api.gitlytics.dev`) | Public URLs |
 
 ---
@@ -126,6 +126,7 @@ The PyPI wheel (`gitlytics`) is strictly focused on **local intelligence, teleme
 | Command | Purpose | Example |
 | :--- | :--- | :--- |
 | `analyze` | Offline Git & AST audit (Tarjan SCC cycles, God Modules, AI Durability, Agent Readiness, CODEOWNERS, DORA) | `gitlytics analyze .` |
+| `audit` | Pure-Git repository audit (agent readiness, CODEOWNERS drift, god modules, package graph, AI durability) | `gitlytics audit .` |
 | `gate` | Behavioral + architectural PR risk gate with JSON or SARIF 2.1.0 output | `gitlytics gate --base-ref origin/main --mode blocking --sarif-out gitlytics.sarif` |
 | `release-check` | Pre-release readiness & 5-language AST exported-symbol breaking change check | `gitlytics release-check --since-tag v1.0.0 --json` |
 | `coverage upload` | Upload compact LCOV / Cobertura coverage summary (≤ 50 KB) via OIDC | `gitlytics coverage upload coverage.xml --repo owner/repo` |
@@ -136,6 +137,7 @@ The PyPI wheel (`gitlytics`) is strictly focused on **local intelligence, teleme
 | `doctor` | Validate environment, token scopes, and local vault health | `gitlytics doctor` |
 | `dashboard` | Serve the local React + FastAPI web studio (`127.0.0.1` by default) | `gitlytics dashboard` |
 | `mcp` | Launch the local stdio MCP server for AI coding agents | `gitlytics mcp --data-dir ./data` |
+| `setup` | Detect coding agents and configure Gitlytics MCP safely (alias `install-mcp`) | `gitlytics setup` |
 
 ### Offline Intelligence Modules
 
@@ -143,7 +145,7 @@ Every module under `gitlytics.intelligence` inspects your checked-out `.git` his
 
 - **AST Architecture (`architecture.py`)** - Tarjan SCC cyclic dependency detection, God Modules, monorepo import graphs, deterministic Mermaid `.mmd` exports, and `.gitlytics.yml` guardrails (`deny_new_cycles`, `forbidden_imports`).
 - **AI Code Durability (`ai_durability.py`)** - Short-term rework and churn durability signals on recent edits to catch fragile code paths early.
-- **Agent Readiness (`agent_readiness.py`)** - 0–100 score across `AGENTS.md`, instruction files, setup workflows, `.gitlytics.yml`, `llms.txt`, and cycle/CI hygiene.
+- **Agent Readiness (`agent_readiness.py`)** - 0-100 score across `AGENTS.md`, instruction files, setup workflows, `.gitlytics.yml`, `llms.txt`, and cycle/CI hygiene.
 - **CODEOWNERS & Ownership (`codeowners.py`)** - Ownership drift, bus-factor concentration, and active reviewer suggestions.
 - **DORA Delivery Metrics (`dora.py`)** - Deployment frequency, lead time, change-failure signals, and recovery cadence derived from history and releases.
 - **Hotspot Review Signals** - Frequently changed files with contributor shares and review rationale *(signals, not defect claims)*.
@@ -247,8 +249,8 @@ Connect **Antigravity**, **Claude Code**, **Cursor**, **Windsurf**, **VS Code**,
 
 | Endpoint | Auth Mode | Capabilities |
 | :--- | :--- | :--- |
-| **`https://api.gitlytics.dev/mcp-oauth`** | 1-click OAuth 2.1 + PKCE | All 10 canonical forge-agnostic tools, 4 MCP Apps, 4 `gitlytics:*` prompts & 3 repo resource templates |
-| **`https://api.gitlytics.dev/mcp`** | Zero-login public *(or optional `Bearer glt_live_...`)* | 5 public tools immediately; all 10 tools + 4 MCP Apps with a scoped API key from [Integrations](https://dashboard.gitlytics.dev/integrations) |
+| **`https://api.gitlytics.dev/mcp-oauth`** | 1-click OAuth 2.1 + PKCE | All 12 canonical forge-agnostic tools, 5 toolsets, 4 MCP Apps, 4 `gitlytics:*` prompts & 3 repo resource templates |
+| **`https://api.gitlytics.dev/mcp`** | Zero-login public *(or optional `Bearer glt_live_...`)* | 5 public tools immediately; all 12 tools + 4 MCP Apps with a scoped API key from [Integrations](https://dashboard.gitlytics.dev/integrations) |
 
 ```json
 {
@@ -400,7 +402,7 @@ Full client configs and tool schemas: **[docs.gitlytics.dev/mcp](https://docs.gi
 | **Gitlytics Portfolio** | Verified developer proof-of-work dossiers across GitHub, 12 coding platforms & PDF export | [portfolio.gitlytics.dev](https://portfolio.gitlytics.dev) |
 | **Gitlytics Cloud Workspace** | Code Guard, Security Deep Scan, Triage Inbox, Alerts (Discord / Email / HMAC Webhooks) & Org Command Center | [dashboard.gitlytics.dev](https://dashboard.gitlytics.dev) |
 | **Gitlytics API & MCP** | 50-card / 200-logo SVG engine, `used_by.svg` & `openssf.svg`, Streamable HTTP MCP (`/mcp-oauth`, `/mcp`) | [api.gitlytics.dev](https://api.gitlytics.dev) |
-| **Web, Docs & Blog** | Official Homepage, Documentation Hub & Engineering Blog | [gitlytics.dev](https://gitlytics.dev) · [docs](https://docs.gitlytics.dev) · [blog](https://blog.gitlytics.dev) |
+| **Web, Docs & Blog** | Official Homepage, Documentation Hub, Engineering Blog & Changelog | [gitlytics.dev](https://gitlytics.dev) · [docs](https://docs.gitlytics.dev) · [blog](https://blog.gitlytics.dev) · [changelog](https://gitlytics.dev/changelog) |
 
 ---
 

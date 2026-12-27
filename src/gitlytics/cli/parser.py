@@ -17,6 +17,10 @@ def _err(message: str) -> None:
 
 def _result_is_empty(result) -> bool:
     """Return True when a fetch yielded no rows for an explicit repo list."""
+    if isinstance(result, dict):
+        return not result.get("repositories")
+    if isinstance(result, list):
+        return len(result) == 0
     try:
         import pandas as pd
 
@@ -24,8 +28,6 @@ def _result_is_empty(result) -> bool:
             return result.empty
     except Exception:
         pass
-    if isinstance(result, dict):
-        return not result.get("repositories")
     return False
 
 
@@ -99,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fetch_parser.add_argument(
         "--return-format",
-        choices=["dataframe", "timeseries", "summary"],
+        choices=["dataframe", "timeseries", "summary", "records"],
         default="dataframe",
         help="Data shape to return.",
     )
@@ -298,6 +300,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit machine-readable JSON output.",
     )
 
+    # Local pure-Git offline repository audit combining public intelligence modules.
+    audit_parser = subparsers.add_parser(
+        "audit",
+        help="Run a pure-Git repository audit (agent readiness, CODEOWNERS drift, god modules, package graph, AI durability).",
+    )
+    audit_parser.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="Path to the local Git repository (default current directory).",
+    )
+    audit_parser.add_argument(
+        "--days",
+        type=int,
+        default=90,
+        help="Lookback window in days (default 90).",
+    )
+    audit_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+    audit_parser.add_argument(
+        "--mermaid",
+        action="store_true",
+        help="Emit a Mermaid architecture/package dependency graph.",
+    )
+
     # Local stdio MCP server subcommand (privacy-first offline CSV vault + SDK).
     mcp_parser = subparsers.add_parser(
         "mcp",
@@ -312,6 +343,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--api-base",
         default="https://api.gitlytics.dev",
         help="Hosted Gitlytics API base URL for widget embed generation.",
+    )
+    mcp_parser.add_argument(
+        "--readonly",
+        action="store_true",
+        default=False,
+        help="Disable mutating MCP tools such as local_sync_archive.",
+    )
+    mcp_parser.add_argument(
+        "--lockdown",
+        action="store_true",
+        default=False,
+        help="Redact untrusted commit messages, branch names, author names, and policy free-text from MCP outputs.",
+    )
+    mcp_parser.add_argument(
+        "--toolsets",
+        default=None,
+        help=(
+            "Comma-separated MCP toolsets to expose: all, vault, git, widgets "
+            "(overrides GITLYTICS_MCP_TOOLSETS; default: all)."
+        ),
+    )
+    mcp_parser.add_argument(
+        "--exclude-tools",
+        default=None,
+        help=(
+            "Comma-separated MCP tool names to disable "
+            "(overrides GITLYTICS_MCP_EXCLUDE_TOOLS; wins over --toolsets)."
+        ),
     )
 
     # Pre-release readiness gate and exported-symbol breaking-change check.
@@ -372,6 +431,61 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         action="store_true",
         help="Emit machine-readable JSON output.",
+    )
+
+    # Interactive coding-agent MCP configuration helper.
+    setup_parser = subparsers.add_parser(
+        "setup",
+        aliases=["install-mcp"],
+        help="Detect coding agents and configure Gitlytics MCP safely.",
+    )
+    setup_parser.add_argument(
+        "--target",
+        default=None,
+        help="Comma-separated agent names (antigravity, claude, codex, cursor, opencode).",
+    )
+    setup_parser.add_argument(
+        "--scope",
+        choices=("global", "project"),
+        default="global",
+        help="Write global user config or project-local config (default: global).",
+    )
+    setup_parser.add_argument(
+        "--mode",
+        choices=("cloud", "local"),
+        default="cloud",
+        help="Configure hosted Cloud MCP (OAuth 2.1) or local stdio MCP (default: cloud).",
+    )
+    setup_parser.add_argument(
+        "--toolset",
+        choices=("core", "security", "triage", "showcase", "docs"),
+        default=None,
+        help="Optional Cloud MCP toolset endpoint (/mcp/x/<toolset>).",
+    )
+    setup_parser.add_argument(
+        "--data-dir",
+        default="./data",
+        help="Data directory for --mode local (default: ./data).",
+    )
+    setup_parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Apply changes without interactive confirmation prompts.",
+    )
+    setup_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show planned changes without modifying any files.",
+    )
+    setup_parser.add_argument(
+        "--print-config",
+        action="store_true",
+        help="Print MCP config snippets without touching files.",
+    )
+    setup_parser.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Remove exact Gitlytics MCP entries created by setup.",
     )
 
     return parser

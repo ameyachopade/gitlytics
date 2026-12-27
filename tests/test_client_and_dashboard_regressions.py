@@ -541,12 +541,16 @@ def test_static_metadata_assets_are_consistent():
         ).decode()
         assert f"'sha256-{digest}'" in headers, "CSP does not allow an inline script"
 
-    # The OG image is hosted; the local library bundle intentionally drops it.
-    assert re.search(
-        r'property="og:image" content="https://dashboard\.gitlytics\.dev/', index_html
-    ), "index.html has no hosted og:image"
+    # Hosted OG/Twitter marketing tags are intentionally stripped from the
+    # local offline dashboard bundle during build:local pruning.
+    assert 'property="og:image"' not in index_html, (
+        "local index.html should not include hosted og:image tags"
+    )
+    assert 'name="twitter:card"' not in index_html, (
+        "local index.html should not include hosted twitter:card tags"
+    )
     assert "gitlytics-banner.png" not in index_html, (
-        "og:image still points at a deleted banner"
+        "stale banner reference found in index.html"
     )
 
     # The PWA manifest must not ship blank names.

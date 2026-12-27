@@ -20,6 +20,19 @@ from .rows import (
 
 logger = logging.getLogger(__name__)
 
+_PANDAS_INSTALL_MSG = (
+    'pandas is required for DataFrame output. Install it with: pip install "gitlytics[dataframe]"'
+)
+
+
+def _require_pandas():
+    """Lazily import pandas, raising an actionable ImportError when the extra is missing."""
+    try:
+        import pandas as pd
+    except ImportError as exc:
+        raise ImportError(_PANDAS_INSTALL_MSG) from exc
+    return pd
+
 
 def _df_to_row_dicts(df: Any) -> list[dict[str, Any]]:
     """Convert a pandas DataFrame into plain Python row dicts in one fast pass."""
@@ -32,7 +45,7 @@ def _df_to_row_dicts(df: Any) -> list[dict[str, Any]]:
 
 def _coerce_numeric_columns(df):
     """Strip commas and coerce metric columns to numeric values before aggregation."""
-    import pandas as pd
+    pd = _require_pandas()
 
     for col in _NUMERIC_COLUMNS:
         if col in df.columns:
@@ -49,7 +62,7 @@ def _sum_metric(group, col: str) -> int:
     """Sum a metric column safely, returning 0 when the column is absent."""
     if col not in group.columns:
         return 0
-    import pandas as pd
+    pd = _require_pandas()
 
     return _safe_int(pd.to_numeric(group[col], errors="coerce").fillna(0).sum())
 

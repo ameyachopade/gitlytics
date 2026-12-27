@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 import threading as _threading
 import time as _time
 from collections import OrderedDict
@@ -18,6 +19,9 @@ from gitlytics.core.repos import fetch_deep_stats_for_top
 from gitlytics.core.traffic import fetch_traffic_data
 from gitlytics.core.users import validate_token
 from gitlytics.io.csv import normalize_csv_dataframe
+from gitlytics.io.payloads import _require_pandas
+
+_MISSING = object()
 
 # Token validation cache: positive results cache 5m, failures 10s so blips recover fast.
 _auth_cache: "OrderedDict[str, tuple]" = OrderedDict()
@@ -74,8 +78,7 @@ def _validate_token_cached(token: str) -> tuple[bool, str]:
 def __getattr__(name: str):
     """Lazily expose `pd` for callers/tests patching `gitlytics.api.cache.pd`."""
     if name == "pd":
-        import pandas as _pd
-
+        _pd = _require_pandas()
         globals()["pd"] = _pd
         return _pd
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -83,7 +86,10 @@ def __getattr__(name: str):
 
 def _read_csv_cached(path: Path) -> pd.DataFrame:
     """Read and normalize a CSV archive file, reusing cached frames when unchanged on disk."""
-    _pd = globals().get("pd") or __getattr__("pd")
+    if "pd" in globals() and sys.modules.get("pandas", _MISSING) is not None:
+        _pd = globals()["pd"]
+    else:
+        _pd = _require_pandas()
 
     try:
         st = path.stat()

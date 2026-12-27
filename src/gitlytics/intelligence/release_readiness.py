@@ -19,6 +19,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional
 
+from ._git_runner import read_blobs_size_bounded, run_git_bytes, validate_git_ref
+
 _GIT_TIMEOUT_SECONDS = 25
 _MAX_SOURCE_BYTES = 512 * 1024
 _MAX_DIFF_FILES = 2000
@@ -756,31 +758,17 @@ def _run_git_bytes(
     stdin_bytes: bytes | None = None,
     check: bool = True,
 ) -> subprocess.CompletedProcess[bytes]:
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo_dir), *args],
-            shell=False,
-            input=stdin_bytes,
-            capture_output=True,
-            timeout=_GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except FileNotFoundError as exc:
-        raise RuntimeError("git executable not found on PATH.") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("git command timed out while inspecting repository.") from exc
-
-    if check and proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
-        raise ValueError(err or f"git {' '.join(args)} failed with exit code {proc.returncode}.")
-    return proc
+    return run_git_bytes(
+        repo_dir,
+        args,
+        stdin_bytes=stdin_bytes,
+        check=check,
+        timeout=_GIT_TIMEOUT_SECONDS,
+    )
 
 
 def _validate_ref(ref: str) -> str:
-    cleaned = (ref or "").strip()
-    if not cleaned or cleaned.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
-        raise ValueError(f"Invalid Git ref: {ref!r}.")
-    return cleaned
+    return validate_git_ref(ref)
 
 
 def _read_blobs_for_paths(
@@ -788,48 +776,17 @@ def _read_blobs_for_paths(
     rev: str,
     paths: Sequence[str],
 ) -> dict[str, str]:
-    """Read source blobs at a specific revision safely via git ls-tree + cat-file."""
+    """Read source blobs at a specific revision safely via size-bounded ls-tree + cat-file."""
     if not paths:
         return {}
-    wanted = sorted({_normalize_path(p) for p in paths if _normalize_path(p)})[:_MAX_DIFF_FILES]
-    proc = _run_git_bytes(
+    return read_blobs_size_bounded(
         repo_root,
-        ["ls-tree", "-r", "-z", rev, "--", *wanted],
-        check=False,
+        rev,
+        paths,
+        max_blob_bytes=_MAX_SOURCE_BYTES,
+        max_files=_MAX_DIFF_FILES,
+        timeout=_GIT_TIMEOUT_SECONDS,
     )
-    if proc.returncode != 0 or not proc.stdout:
-        return {}
-    entries: list[tuple[str, str]] = []
-    for chunk in proc.stdout.split(b"\x00"):
-        if not chunk or b"\t" not in chunk:
-            continue
-        meta_b, path_b = chunk.split(b"\t", 1)
-        meta = meta_b.decode("ascii", errors="replace").split()
-        rel = _normalize_path(path_b.decode("utf-8", errors="replace"))
-        if len(meta) >= 3 and meta[0] != "120000" and meta[1] == "blob" and rel:
-            entries.append((rel, meta[2]))
-    if not entries:
-        return {}
-    stdin_payload = b"\n".join(sha.encode("ascii") for _, sha in entries) + b"\n"
-    cat_proc = _run_git_bytes(repo_root, ["cat-file", "--batch"], stdin_bytes=stdin_payload)
-    out = cat_proc.stdout
-    pos = 0
-    contents: dict[str, str] = {}
-    for rel, _ in entries:
-        nl = out.find(b"\n", pos)
-        if nl == -1:
-            break
-        header = out[pos:nl].decode("ascii", errors="replace")
-        pos = nl + 1
-        parts = header.split()
-        if len(parts) < 3 or parts[1] == "missing":
-            continue
-        size = int(parts[2])
-        blob = out[pos : pos + size]
-        pos += size + 1
-        if size <= _MAX_SOURCE_BYTES:
-            contents[rel] = blob.decode("utf-8", errors="replace")
-    return contents
 
 
 def run_local_release_check(

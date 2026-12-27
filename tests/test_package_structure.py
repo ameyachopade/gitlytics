@@ -29,7 +29,7 @@ def test_public_all_exports_exist_and_match_version():
 
 
 def test_backward_compat_imports_for_backend_and_cli():
-    """Verify external import paths used by gitlytics-backend, uvicorn, and legacy callers."""
+    """Verify external import paths used by hosted API services, uvicorn, and legacy callers."""
     import gitlytics
     import gitlytics.api
     import gitlytics.automation
@@ -40,7 +40,7 @@ def test_backward_compat_imports_for_backend_and_cli():
     import gitlytics.process
     import gitlytics.username
 
-    # Contracts consumed by gitlytics-backend/app/routes.py and app/auth/token.py.
+    # Contracts consumed by downstream API servers and token validators.
     for attr in (
         "GitHubRateLimitError",
         "TokenExpiredError",

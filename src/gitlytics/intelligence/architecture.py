@@ -156,7 +156,7 @@ def detect_god_modules(by_file: Mapping[str, Mapping[str, Any]],
         incoming = int(metrics.get("incoming_importers") or 0)
         outgoing = int(metrics.get("outgoing_imports") or 0)
         touches = int(hot.get("touches") or 0)
-        changes = int(hot.get("changes") or hot.get("churn") or 0)
+        changes = int(hot.get("changes") or hot.get("line_changes") or hot.get("churn") or 0)
         rework = float(hot.get("rework_14d_pct") or 0)
         if incoming < fan_in or outgoing < fan_out or (touches < 3 and changes < 100 and rework < 25):
             continue

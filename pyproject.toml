@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gitlytics"
-version = "0.13.1"
+version = "0.14.0"
 description = "Git Intelligence for Teams & AI Agents - persistent traffic vaults, pure-Git local analysis, local dashboard, and stdio MCP server."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,9 +20,7 @@ authors = [
 dependencies = [
     "requests>=2.34.2",
     "certifi>=2026.11.20",
-    "pandas>=3.1.1",
-    "numpy>=2.4.6",
-    "croniter>=7.0.0"
+    "croniter>=7.0.0",
 ]
 keywords = [
     "github",
@@ -50,11 +48,18 @@ Repository = "https://github.com/ameyachopade/gitlytics"
 "Bug Tracker" = "https://github.com/ameyachopade/gitlytics/issues"
 
 [project.optional-dependencies]
+# Optional extra for pandas DataFrame output (`fetch_traffic(..., return_format="dataframe")`, `read_csv_df`).
+dataframe = [
+    "pandas>=3.1.1",
+    "numpy>=2.4.6",
+]
 # Optional extras for the local FastAPI dashboard server.
 dashboard = [
     "fastapi>=0.162.0",
     "uvicorn>=0.54.0",
-    "python-multipart>=0.0.33"
+    "python-multipart>=0.0.33",
+    "pandas>=3.1.1",
+    "numpy>=2.4.6",
 ]
 # Optional extra marker for local stdio MCP server (`gitlytics mcp`).
 # Uses zero external runtime dependencies beyond core gitlytics.
@@ -64,7 +69,9 @@ dev = [
     "pytest-cov>=7.1.0",
     "httpx2>=2.16.2",       # required by FastAPI TestClient in test_api.py
     "anyio[trio]>=4.16.0",  # async test support
-    "python-dotenv>=1.2.4"  # only tests load .env files
+    "python-dotenv>=1.2.4", # only tests load .env files
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
 ]
 
 
@@ -85,7 +92,7 @@ exclude = [
 ]
 
 [tool.setuptools.package-data]
-"gitlytics" = ["static/**/*", "static/*"]
+"gitlytics" = ["py.typed", "static/**/*", "static/*"]
 
 [tool.pytest.ini_options]
 # Only collect files that match the offline test naming convention.

@@ -209,6 +209,16 @@ def _env_token_allowed() -> bool:
     }
 
 
+def _is_loopback_mode() -> bool:
+    """Return True when serving a local loopback bind (zero-token vault/.git access)."""
+    return (os.environ.get("GITLYTICS_LOOPBACK_ONLY") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    } or _env_token_allowed()
+
+
 def _get_token(token: str = None) -> str | None:
     """Resolve the active GitHub token, preferring explicit request tokens over env fallback."""
     if token and token.strip():

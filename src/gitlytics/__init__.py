@@ -25,6 +25,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "serve_dashboard": (".sdk", "serve_dashboard"),
     "_coerce_metrics": (".sdk", "_coerce_metrics"),
     "fetch_star_history": (".core.stars", "fetch_star_history"),
+    "read_csv_df": (".io.csv", "read_csv_df"),
     "_write_csv_safely": (".io.atomic", "_write_csv_safely"),
     "_write_json_safely": (".io.atomic", "_write_json_safely"),
 }
@@ -34,6 +35,7 @@ __all__ = [
     "fetch_star_history",
     "sync",
     "serve_dashboard",
+    "read_csv_df",
     "__version__",
     "GitHubAPIError",
     "GitHubRateLimitError",

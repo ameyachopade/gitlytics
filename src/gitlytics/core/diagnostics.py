@@ -61,7 +61,7 @@ def _scan_csv_vault(data_dir: str | Path) -> dict[str, Any]:
     for csv_path in csv_files:
         try:
             _, rows = read_csv_rows(csv_path)
-        except OSError:
+        except (OSError, ValueError):
             continue
         for row in rows:
             repo_name = str(row.get("repository") or "").strip()
