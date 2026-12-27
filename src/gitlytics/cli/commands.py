@@ -631,6 +631,10 @@ def main(argv=None) -> None:
         _cmd_release_check(args)
     elif args.command == "coverage":
         _cmd_coverage(args)
+    elif args.command in ("setup", "install-mcp"):
+        from .agent_setup import run_setup
+
+        sys.exit(run_setup(args))
     elif args.command == "mcp":
         from gitlytics.mcp.server import run_stdio_server
 
@@ -646,3 +650,11 @@ def main(argv=None) -> None:
         except ValueError as exc:
             _err(f"Error: {exc}")
             sys.exit(2)
+
+    if args.command not in ("mcp", "setup", "install-mcp"):
+        from .agent_setup import maybe_print_hint
+
+        maybe_print_hint(
+            args.command,
+            json_output=bool(getattr(args, "json", False) or getattr(args, "as_json", False)),
+        )

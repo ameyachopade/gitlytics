@@ -433,4 +433,59 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit machine-readable JSON output.",
     )
 
+    # Interactive coding-agent MCP configuration helper.
+    setup_parser = subparsers.add_parser(
+        "setup",
+        aliases=["install-mcp"],
+        help="Detect coding agents and configure Gitlytics MCP safely.",
+    )
+    setup_parser.add_argument(
+        "--target",
+        default=None,
+        help="Comma-separated agent names (antigravity, claude, codex, cursor, opencode).",
+    )
+    setup_parser.add_argument(
+        "--scope",
+        choices=("global", "project"),
+        default="global",
+        help="Write global user config or project-local config (default: global).",
+    )
+    setup_parser.add_argument(
+        "--mode",
+        choices=("cloud", "local"),
+        default="cloud",
+        help="Configure hosted Cloud MCP (OAuth 2.1) or local stdio MCP (default: cloud).",
+    )
+    setup_parser.add_argument(
+        "--toolset",
+        choices=("core", "security", "triage", "showcase", "docs"),
+        default=None,
+        help="Optional Cloud MCP toolset endpoint (/mcp/x/<toolset>).",
+    )
+    setup_parser.add_argument(
+        "--data-dir",
+        default="./data",
+        help="Data directory for --mode local (default: ./data).",
+    )
+    setup_parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Apply changes without interactive confirmation prompts.",
+    )
+    setup_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show planned changes without modifying any files.",
+    )
+    setup_parser.add_argument(
+        "--print-config",
+        action="store_true",
+        help="Print MCP config snippets without touching files.",
+    )
+    setup_parser.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Remove exact Gitlytics MCP entries created by setup.",
+    )
+
     return parser

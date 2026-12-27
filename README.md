@@ -136,6 +136,7 @@ The PyPI wheel (`gitlytics`) is strictly focused on **local intelligence, teleme
 | `doctor` | Validate environment, token scopes, and local vault health | `gitlytics doctor` |
 | `dashboard` | Serve the local React + FastAPI web studio (`127.0.0.1` by default) | `gitlytics dashboard` |
 | `mcp` | Launch the local stdio MCP server for AI coding agents | `gitlytics mcp --data-dir ./data` |
+| `setup` | Detect coding agents and configure Gitlytics MCP safely (alias `install-mcp`) | `gitlytics setup` |
 
 ### Offline Intelligence Modules
 
