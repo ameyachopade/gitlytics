@@ -36,6 +36,7 @@ from .security import (
     STATIC_DIR,
     _env_token_allowed,
     _get_token,
+    _is_loopback_mode,
     _require_browser_same_origin,
     _require_upload_access,
 )
@@ -389,7 +390,7 @@ def _require_local_auth_if_shared(
 ) -> str | None:
     """Enforce same-origin checks and require Bearer auth when env-token fallback is disabled."""
     _require_browser_same_origin(request)
-    if _env_token_allowed():
+    if _is_loopback_mode():
         return None
     # Non-loopback or shared dashboard binds must never expose local CSV vaults
     # or workspace Git repositories unauthenticated; validate a Bearer token.

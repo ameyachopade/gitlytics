@@ -280,8 +280,15 @@ def serve_dashboard(
     orig_token = os.environ.get("GITLYTICS_TOKEN")
     orig_data_dir = os.environ.get("GITLYTICS_DATA_DIR")
     orig_allow_env_token = os.environ.get("GITLYTICS_ALLOW_ENV_TOKEN")
+    orig_loopback_only = os.environ.get("GITLYTICS_LOOPBACK_ONLY")
     try:
         loopback = host in ("127.0.0.1", "::1", "localhost")
+        if loopback:
+            # Mark loopback binds explicitly so pure-local CSV vault and .git
+            # analysis work with zero GitHub tokens while shared binds still require auth.
+            os.environ["GITLYTICS_LOOPBACK_ONLY"] = "1"
+        else:
+            os.environ.pop("GITLYTICS_LOOPBACK_ONLY", None)
         if token and loopback:
             os.environ["GITLYTICS_TOKEN"] = (token or "").strip()
             os.environ["GITLYTICS_ALLOW_ENV_TOKEN"] = "1"
@@ -340,6 +347,10 @@ def serve_dashboard(
             os.environ.pop("GITLYTICS_ALLOW_ENV_TOKEN", None)
         else:
             os.environ["GITLYTICS_ALLOW_ENV_TOKEN"] = orig_allow_env_token
+        if orig_loopback_only is None:
+            os.environ.pop("GITLYTICS_LOOPBACK_ONLY", None)
+        else:
+            os.environ["GITLYTICS_LOOPBACK_ONLY"] = orig_loopback_only
         if orig_data_dir is None:
             os.environ.pop("GITLYTICS_DATA_DIR", None)
         else:
