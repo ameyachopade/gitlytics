@@ -5,7 +5,7 @@
   Permissions-Policy: camera=(), microphone=(), geolocation=()
   Strict-Transport-Security: max-age=31536000; includeSubDomains
   Cross-Origin-Resource-Policy: same-site
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'sha256-COEHF19R99ZFcK6R/us8wtzZ7/ztH0hCRWgwnK1gRV0=' 'sha256-dCJ3tyXeSDmSahucQlGV4sBdVEpR5B+OKOwlM8YTUrQ='; connect-src 'self' https://api.github.com; img-src 'self' data: blob: https://avatars.githubusercontent.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'sha256-COEHF19R99ZFcK6R/us8wtzZ7/ztH0hCRWgwnK1gRV0=' 'sha256-bQFyacXJNCLlvynmVPOsJrFk6Rkee9bgTBdHUZIru0c='; connect-src 'self' https://api.github.com; img-src 'self' data: blob: https://avatars.githubusercontent.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'
 
 # Hashed Vite bundles - safe to cache forever because filename changes on every build
 /assets/*
