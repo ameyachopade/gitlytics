@@ -341,6 +341,81 @@ def local_repo_audit(
     }
 
 
+def local_test_impact(
+    path: str = ".",
+    *,
+    files: Optional[Sequence[str]] = None,
+    staged: bool = False,
+    days: int = 90,
+    max_tests: int = 50,
+    allowed_root: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Map changed or staged files to impacted tests within allowed_root."""
+    if isinstance(days, bool) or not isinstance(days, int) or not (1 <= days <= 3650):
+        raise LocalMcpToolError(
+            "days must be an integer between 1 and 3650.",
+            code="invalid_arguments",
+        )
+    if isinstance(max_tests, bool) or not isinstance(max_tests, int) or not (1 <= max_tests <= 200):
+        raise LocalMcpToolError(
+            "max_tests must be an integer between 1 and 200.",
+            code="invalid_arguments",
+        )
+    if not isinstance(staged, bool):
+        raise LocalMcpToolError(
+            "staged must be a boolean.",
+            code="invalid_arguments",
+        )
+    if files is not None:
+        if (
+            isinstance(files, (str, bytes))
+            or not isinstance(files, Sequence)
+            or any(not isinstance(f, str) for f in files)
+        ):
+            raise LocalMcpToolError(
+                "files must be a list of repository-relative file path strings.",
+                code="invalid_arguments",
+            )
+        if len(files) > 200:
+            raise LocalMcpToolError(
+                "files may contain at most 200 paths.",
+                code="invalid_arguments",
+            )
+
+    resolved_root = _resolve_allowed_root(allowed_root)
+    try:
+        repo_dir = _resolve_repo_root(path or ".", resolved_root)
+    except ValueError as exc:
+        msg = str(exc)
+        code = (
+            "path_outside_workspace"
+            if "outside the allowed local workspace" in msg.lower()
+            or "escapes" in msg.lower()
+            or "not inside" in msg.lower()
+            else "invalid_arguments"
+        )
+        raise LocalMcpToolError(msg, code=code) from exc
+
+    from gitlytics.intelligence.test_impact import compute_test_impact
+
+    result = compute_test_impact(
+        repo_dir,
+        files=list(files) if files is not None else None,
+        staged=staged,
+        days=days,
+        max_tests=max_tests,
+    )
+    return {
+        **result,
+        "meta": {
+            "source": "local_git",
+            "window_days": days,
+            "response_format": "detailed",
+            "truncated": bool(result.get("truncated", False)),
+        },
+    }
+
+
 def read_local_policy_resource(
     path: str = ".",
     *,
@@ -468,6 +543,7 @@ __all__ = [
     "local_release_check",
     "local_repo_analyze",
     "local_repo_audit",
+    "local_test_impact",
     "read_local_agent_readiness_resource",
     "read_local_codeowners_resource",
     "read_local_policy_resource",

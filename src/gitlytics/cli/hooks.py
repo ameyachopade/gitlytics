@@ -27,6 +27,7 @@ from gitlytics.intelligence.risk_gate import (
 
 SUPPORTED_HOOK_AGENTS: tuple[str, ...] = ("claude", "codex", "cursor")
 HOOK_MARKER = "gitlytics hook check"
+_CANONICAL_HOOK_COMMANDS = frozenset({HOOK_MARKER, f"{HOOK_MARKER} --blocking"})
 
 _VALID_SCOPES = frozenset({"project", "user"})
 _MAX_STDIN_BYTES = 256 * 1024
@@ -87,19 +88,17 @@ def _config_base_and_path(
 
 
 def _is_safe_config_target(base_root: Path, target_path: Path) -> tuple[bool, str | None]:
-    """Refuse symlinked config files or parent directories escaping the target config root."""
+    """Refuse symlinked config files, parent dirs, or backup files unconditionally."""
     base_resolved = base_root.resolve()
     parent = target_path.parent
+    bak_path = target_path.with_name(f"{target_path.name}.gitlytics.bak")
     try:
         if parent.is_symlink():
-            parent_resolved = parent.resolve()
-            if not parent_resolved.is_relative_to(base_resolved):
-                return False, f"Refusing symlink directory {parent} escaping {base_resolved}."
+            return False, f"Refusing symlink directory {parent}."
         if target_path.is_symlink():
-            target_resolved = target_path.resolve()
-            parent_resolved = parent.resolve()
-            if not target_resolved.is_relative_to(parent_resolved) or not target_resolved.is_relative_to(base_resolved):
-                return False, f"Refusing symlink config file {target_path} escaping {parent_resolved}."
+            return False, f"Refusing symlink config file {target_path}."
+        if bak_path.is_symlink():
+            return False, f"Refusing symlink backup file {bak_path}."
         if not target_path.resolve().is_relative_to(base_resolved):
             return False, f"Refusing config path {target_path} outside {base_resolved}."
     except OSError as exc:
@@ -115,12 +114,13 @@ def _entry_contains_marker(entry: Any) -> bool:
     if not isinstance(entry, Mapping):
         return False
     direct_cmd = entry.get("command")
-    if isinstance(direct_cmd, str) and HOOK_MARKER in direct_cmd:
+    if isinstance(direct_cmd, str) and direct_cmd.strip() in _CANONICAL_HOOK_COMMANDS:
         return True
     nested = entry.get("hooks")
     if isinstance(nested, list):
         return any(
-            isinstance(sub, Mapping) and HOOK_MARKER in str(sub.get("command") or "")
+            isinstance(sub, Mapping)
+            and str(sub.get("command") or "").strip() in _CANONICAL_HOOK_COMMANDS
             for sub in nested
         )
     return False
@@ -173,7 +173,7 @@ def _install_single_agent(
     cmd_str = _hook_command(blocking)
     if agent == "cursor":
         desired_entry: dict[str, Any] = {"command": cmd_str}
-        version_changed = data.get("version") != 1
+        version_changed = "version" not in data
         data.setdefault("version", 1)
     else:
         desired_entry = {
@@ -182,21 +182,26 @@ def _install_single_agent(
         }
         version_changed = False
 
-    match_idx: int | None = None
-    for idx, entry in enumerate(existing_list):
-        if _entry_contains_marker(entry):
-            match_idx = idx
-            break
+    match_indices = [
+        idx for idx, entry in enumerate(existing_list) if _entry_contains_marker(entry)
+    ]
 
-    if match_idx is not None:
-        if existing_list[match_idx] == desired_entry and not version_changed:
+    if match_indices:
+        first_idx = match_indices[0]
+        has_duplicates = len(match_indices) > 1
+        if not has_duplicates and existing_list[first_idx] == desired_entry and not version_changed:
             return {
                 "agent": agent,
                 "status": "unchanged",
                 "path": str(config_path),
                 "detail": f"Gitlytics hook already configured in {config_path}.",
             }
-        existing_list[match_idx] = desired_entry
+        existing_list[first_idx] = desired_entry
+        if has_duplicates:
+            dup_set = set(match_indices[1:])
+            hooks_obj[event_key] = [
+                entry for idx, entry in enumerate(existing_list) if idx not in dup_set
+            ]
         status = "updated"
     else:
         existing_list.append(desired_entry)
@@ -357,7 +362,7 @@ def _extract_files_from_stdin(stdin_text: str | None) -> list[str]:
         return []
     try:
         parsed = json.loads(stdin_text)
-    except (ValueError, json.JSONDecodeError):
+    except (ValueError, json.JSONDecodeError, RecursionError):
         return []
     if not isinstance(parsed, Mapping):
         return []
@@ -394,20 +399,11 @@ def _sanitize_repo_file(raw_path: str, repo_root: Path) -> str | None:
     if any(segment == ".." for segment in as_posix.split("/")):
         return None
 
-    candidate = Path(cleaned)
     try:
-        if candidate.is_absolute():
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(repo_root):
-                return None
-            rel = resolved.relative_to(repo_root).as_posix()
-        else:
-            joined = repo_root / cleaned
-            if joined.is_symlink() and not joined.resolve().is_relative_to(repo_root):
-                return None
-            if joined.exists() and not joined.resolve().is_relative_to(repo_root):
-                return None
-            rel = posixpath.normpath(as_posix)
+        resolved = (repo_root / cleaned).resolve(strict=False)
+        if not resolved.is_relative_to(repo_root):
+            return None
+        rel = resolved.relative_to(repo_root).as_posix()
     except OSError:
         return None
 
@@ -509,12 +505,12 @@ def run_hook_check(
     if not checked_files and not had_explicit_inputs and _remaining_timeout(deadline) > 0.0:
         staged_out = _run_git(
             repo_root,
-            ["diff", "--cached", "--name-only", "--diff-filter=ACDMR"],
+            ["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACDMR", "--"],
             timeout_s=_remaining_timeout(deadline),
         )
         if staged_out:
-            for line in staged_out.splitlines():
-                sanitized = _sanitize_repo_file(line, repo_root)
+            for chunk in staged_out.split("\x00"):
+                sanitized = _sanitize_repo_file(chunk, repo_root)
                 if sanitized and sanitized not in seen_files:
                     seen_files.add(sanitized)
                     checked_files.append(sanitized)
@@ -522,6 +518,7 @@ def run_hook_check(
     warnings: list[dict[str, Any]] = []
     highest_rank = _SEVERITY_RANK["low"]
     should_block = False
+    result_status = "ok"
 
     # 1. Local .gitlytics.yml / .gitlytics.yaml rule evaluation.
     cfg = load_local_repo_config(repo_root)
@@ -545,17 +542,19 @@ def run_hook_check(
         )
 
     # 2. Staged test-file deletions always raise a high-severity warning.
+    deletion_check_completed = False
     if _remaining_timeout(deadline) > 0.0:
         deleted_out = _run_git(
             repo_root,
-            ["diff", "--cached", "--name-only", "--diff-filter=D"],
+            ["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z", "--diff-filter=D", "--"],
             timeout_s=_remaining_timeout(deadline),
         )
-        if deleted_out:
+        if deleted_out is not None:
+            deletion_check_completed = True
             deleted_tests = [
                 norm
-                for line in deleted_out.splitlines()
-                if (norm := _sanitize_repo_file(line, repo_root)) and _is_test_path(norm)
+                for chunk in deleted_out.split("\x00")
+                if chunk and (norm := _sanitize_repo_file(chunk, repo_root)) and _is_test_path(norm)
             ]
             if deleted_tests:
                 highest_rank = max(highest_rank, _SEVERITY_RANK["high"])
@@ -570,17 +569,31 @@ def run_hook_check(
                     }
                 )
 
+    if blocking and not deletion_check_completed:
+        result_status = "incomplete"
+        highest_rank = max(highest_rank, _SEVERITY_RANK["high"])
+        should_block = True
+        warnings.append(
+            {
+                "kind": "incomplete_check",
+                "rule_id": "staged-test-deletion-unavailable",
+                "severity": "high",
+                "files": [],
+                "message": "Staged test-deletion check did not complete within the budget; failing closed in blocking mode.",
+            }
+        )
+
     # 3. Fast bounded churn check on target files (respects budget_ms).
     if checked_files and _remaining_timeout(deadline) > 0.01:
         log_out = _run_git(
             repo_root,
-            ["log", f"-n{_MAX_CHURN_COMMITS}", "--name-only", "--pretty=format:"],
+            ["-c", "core.quotepath=false", "log", f"-n{_MAX_CHURN_COMMITS}", "--name-only", "-z", "--pretty=format:"],
             timeout_s=_remaining_timeout(deadline),
         )
         if log_out:
             counts: Counter[str] = Counter()
-            for line in log_out.splitlines():
-                norm = _normalize_rel_path(line)
+            for chunk in log_out.split("\x00"):
+                norm = _normalize_rel_path(chunk.strip())
                 if norm:
                     counts[norm] += 1
             hot_matches = [
@@ -609,7 +622,7 @@ def run_hook_check(
         else f"No risk warnings for {len(checked_files)} file(s)."
     )
     return _finish(
-        "ok",
+        result_status,
         risk_level=risk_level,
         checked_files=checked_files,
         warnings=warnings,

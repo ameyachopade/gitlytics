@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import posixpath
 import re
+import secrets
+import shlex
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from pathlib import Path
@@ -28,13 +30,13 @@ _TEST_DIR_SEGMENTS = frozenset({"tests", "test", "__tests__", "spec"})
 _JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 _JS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs|cjs)$", re.IGNORECASE)
 
-_PY_FROM_IMPORT_RE = re.compile(r"^\s*from\s+(\.{0,3}[A-Za-z0-9_.]*)\s+import\s+([^\n#]+)", re.MULTILINE)
-_PY_IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.,\s]+)", re.MULTILINE)
+_PY_FROM_IMPORT_RE = re.compile(r"^[ \t]*from[ \t]+(\.{0,3}[A-Za-z0-9_.]*)[ \t]+import[ \t]+([^\n#]+)", re.MULTILINE)
+_PY_IMPORT_RE = re.compile(r"^[ \t]*import[ \t]+([A-Za-z0-9_., \t]+)", re.MULTILINE)
 _JS_IMPORT_RE = re.compile(
-    r"""(?:import\s+(?:[^'"]+\s+from\s+)?|require\s*\(\s*|import\s*\(\s*)['"]([^'"]+)['"]"""
+    r"""(?:import[ \t]+(?:[^'"\n]{1,200}[ \t]+from[ \t]+)?|require[ \t]*\([ \t]*|import[ \t]*\([ \t]*)['"]([^'"\n]{1,240})['"]"""
 )
-_GO_IMPORT_STR_RE = re.compile(r'"([^"]+)"')
-_DELETE_MODE_RE = re.compile(r"^delete mode \d+\s+(.+)$")
+_GO_IMPORT_STR_RE = re.compile(r'"([^"\n]{1,240})"')
+_DELETE_MODE_RE = re.compile(r"^delete mode \d+[ \t]+(.+)$")
 
 
 def is_test_file(rel_path: str) -> bool:
@@ -228,14 +230,18 @@ def _compute_cochange(
     if not non_test_targets:
         return target_touches, pair_counts
 
+    marker = f"__GITLYTICS_COMMIT_{secrets.token_hex(16)}__"
     raw = run_git_text(
         repo_root,
         [
+            "-c",
+            "core.quotepath=false",
             "log",
             f"--since={days}.days",
             "--name-only",
-            f"--pretty=format:{_COMMIT_MARKER}",
-            f"-n",
+            "-z",
+            f"--pretty=format:{marker}%x00",
+            "-n",
             str(_MAX_HISTORY_COMMITS),
         ],
         check=False,
@@ -260,49 +266,65 @@ def _compute_cochange(
                     pair_counts[(tgt, tst)] += 1
         current_files.clear()
 
-    for line in raw.splitlines():
-        s = line.strip()
+    for token in raw.split("\x00"):
+        s = token.strip()
         if not s:
             continue
-        if s == _COMMIT_MARKER:
+        if marker in s:
             _flush()
-        else:
-            norm = normalize_repo_path(s)
-            if norm:
-                current_files.add(norm)
+            continue
+        norm = normalize_repo_path(s)
+        if norm:
+            current_files.add(norm)
     _flush()
     return target_touches, pair_counts
 
 
 def _inspect_test_deletion_guard(repo_root: Path, *, staged: bool) -> dict[str, Any]:
-    args = ["diff", "--numstat", "--summary", "--"]
+    diff_args = ["-c", "core.quotepath=false", "diff", "--numstat", "-z", "--"]
+    sum_args = ["-c", "core.quotepath=false", "diff", "--summary", "-z", "--"]
     if staged:
-        args.insert(1, "--cached")
-    raw = run_git_text(repo_root, args, check=False)
+        diff_args.insert(3, "--cached")
+        sum_args.insert(3, "--cached")
 
     deleted_tests: set[str] = set()
-    numstat_rows: list[tuple[int, int, str]] = []
-    for line in raw.splitlines():
-        del_match = _DELETE_MODE_RE.match(line.strip())
+    raw_sum = run_git_text(repo_root, sum_args, check=False)
+    for token in raw_sum.split("\x00"):
+        del_match = _DELETE_MODE_RE.match(token.strip())
         if del_match:
             dpath = normalize_repo_path(del_match.group(1).strip())
             if dpath and is_test_file(dpath):
                 deleted_tests.add(dpath)
+
+    numstat_rows: list[tuple[int, int, str]] = []
+    raw_num = run_git_text(repo_root, diff_args, check=False)
+    tokens = raw_num.split("\x00")
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if not entry:
             continue
-        parts = line.split("\t")
-        if len(parts) == 3:
-            add_s, del_s, path_s = parts
-            if add_s == "-" or del_s == "-":
-                continue
-            norm = normalize_repo_path(path_s)
-            if not norm or not is_test_file(norm):
-                continue
-            try:
-                added = int(add_s)
-                deleted = int(del_s)
-            except ValueError:
-                continue
-            numstat_rows.append((added, deleted, norm))
+        parts = entry.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        add_s, del_s, path_s = parts
+        # Handle -z rename format where path_s is empty and next two entries are old/new paths.
+        if path_s == "" and i + 1 < len(tokens):
+            _old_p = tokens[i]
+            path_s = tokens[i + 1]
+            i += 2
+        if add_s == "-" or del_s == "-":
+            continue
+        norm = normalize_repo_path(path_s)
+        if not norm or not is_test_file(norm):
+            continue
+        try:
+            added = int(add_s)
+            deleted = int(del_s)
+        except ValueError:
+            continue
+        numstat_rows.append((added, deleted, norm))
 
     shrunk_tests: list[dict[str, Any]] = []
     for added, deleted, norm in numstat_rows:
@@ -338,19 +360,29 @@ def _inspect_test_deletion_guard(repo_root: Path, *, staged: bool) -> dict[str, 
     }
 
 
+def _safe_cli_arg(path: str) -> bool:
+    return bool(path) and not any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+
+
 def _build_suggested_commands(impacted_paths: Sequence[str]) -> list[str]:
-    py_tests = [p for p in impacted_paths if p.lower().endswith(".py")]
-    js_tests = [p for p in impacted_paths if p.lower().endswith(_JS_EXTS)]
-    go_pkgs = sorted({posixpath.dirname(p) or "." for p in impacted_paths if p.lower().endswith("_test.go")})
-    rs_tests = [p for p in impacted_paths if p.lower().endswith(".rs")]
+    py_tests = [shlex.quote(p) for p in impacted_paths if p.lower().endswith(".py") and _safe_cli_arg(p)]
+    js_tests = [shlex.quote(p) for p in impacted_paths if p.lower().endswith(_JS_EXTS) and _safe_cli_arg(p)]
+    go_pkgs = sorted(
+        {
+            shlex.quote(f"./{posixpath.dirname(p)}" if posixpath.dirname(p) else ".")
+            for p in impacted_paths
+            if p.lower().endswith("_test.go") and _safe_cli_arg(p)
+        }
+    )
+    rs_tests = [p for p in impacted_paths if p.lower().endswith(".rs") and _safe_cli_arg(p)]
 
     cmds: list[str] = []
     if py_tests:
-        cmds.append("pytest " + " ".join(py_tests[:8]))
+        cmds.append("pytest -- " + " ".join(py_tests[:8]))
     if js_tests:
-        cmds.append("npx vitest run " + " ".join(js_tests[:8]))
+        cmds.append("npx --yes vitest run -- " + " ".join(js_tests[:8]))
     if go_pkgs:
-        cmds.append("go test " + " ".join(f"./{pkg}" if pkg != "." else "." for pkg in go_pkgs[:8]))
+        cmds.append("go test -- " + " ".join(go_pkgs[:8]))
     if rs_tests:
         cmds.append("cargo test")
     return cmds
@@ -435,6 +467,8 @@ def compute_test_impact(
             item["path"],
         )
     )
+    total_impacted = len(impacted)
+    truncated = bool(len(tracked_tests) > _MAX_TEST_FILES_SCANNED or total_impacted > safe_max)
     impacted = impacted[:safe_max]
 
     guard = _inspect_test_deletion_guard(toplevel, staged=staged)
@@ -445,6 +479,7 @@ def compute_test_impact(
         "target_files": target_files,
         "impacted_tests": impacted,
         "impacted_count": len(impacted),
+        "truncated": truncated,
         "test_deletion_guard": guard,
         "suggested_commands": suggested_commands,
     }

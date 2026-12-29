@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Ameya Sanjay Chopade
 # SPDX-License-Identifier: LicenseRef-Apache-2.0-with-Commons-Clause
-"""Zero-dependency local MCP 2025-06-18 stdio server (`gitlytics mcp`).
+"""Zero-dependency local MCP 2026-07-28 stdio server with 2025-06-18 default (`gitlytics mcp`).
 
 Security invariants:
 - No tool schema exposes a `token` or credential argument so secrets never
@@ -26,7 +26,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional, Sequence, TextIO
+from typing import Any, Callable, Optional, Sequence, TextIO
 from urllib.parse import parse_qs, urlsplit
 
 from gitlytics._version import __version__
@@ -37,6 +37,7 @@ from .intelligence_tools import (
     local_gate_check,
     local_release_check,
     local_repo_audit,
+    local_test_impact,
     read_local_agent_readiness_resource,
     read_local_codeowners_resource,
     read_local_policy_resource,
@@ -73,8 +74,44 @@ from .widget_tools import (
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+SUPPORTED_PROTOCOL_VERSIONS = ("2026-07-28", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
+
+
+_MAX_PROGRESS_TOKEN_STR_LEN = 256
+_MAX_PROGRESS_TOKEN_INT = (2**63) - 1
+
+
+def _is_valid_progress_token(token: Any) -> bool:
+    if isinstance(token, bool):
+        return False
+    if isinstance(token, int):
+        return abs(token) <= _MAX_PROGRESS_TOKEN_INT
+    if isinstance(token, str):
+        return bool(token.strip()) and len(token) <= _MAX_PROGRESS_TOKEN_STR_LEN
+    return False
+
+
+def _emit_progress(
+    notify: Optional[Callable[[dict[str, Any]], None]],
+    token: Any,
+    progress: int,
+    message: str,
+) -> None:
+    if notify is None or not _is_valid_progress_token(token):
+        return
+    notify(
+        {
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {
+                "progressToken": token,
+                "progress": progress,
+                "total": 100,
+                "message": message,
+            },
+        }
+    )
 
 LOCKDOWN_REDACTED_MARKER = "[redacted:lockdown]"
 
@@ -106,6 +143,7 @@ _LOCKDOWN_REDACTED_STRING_KEYS: frozenset[str] = frozenset(
         "proof",
         "summary",
         "detail",
+        "warning",
         "pattern",
         "from",
         "to",
@@ -147,6 +185,7 @@ _LOCKDOWN_REDACTED_LIST_KEYS: frozenset[str] = frozenset(
         "active_declared_owners",
         "stale_owners",
         "patch_suggestions",
+        "suggested_commands",
         "warnings",
         "referrers",
         "popular_paths",
@@ -483,7 +522,7 @@ def resolve_local_enabled_tools(
 
     Precedence:
     - Explicit CLI/constructor values override GITLYTICS_MCP_TOOLSETS / GITLYTICS_MCP_EXCLUDE_TOOLS.
-    - Omitted toolsets defaults to "all" (all 10 canonical tools).
+    - Omitted toolsets defaults to "all" (all 11 canonical tools).
     - Invalid or explicitly empty toolset values fail fast with ValueError.
     - exclude_tools always wins over toolsets (resolving legacy aliases too).
     """
@@ -572,9 +611,10 @@ class LocalMcpServer:
         )
 
     def _listed_tools(self) -> list[dict[str, Any]]:
-        return [
-            tool for tool in LOCAL_TOOL_DEFINITIONS if tool["name"] in self.enabled_tools
-        ]
+        return sorted(
+            (tool for tool in LOCAL_TOOL_DEFINITIONS if tool["name"] in self.enabled_tools),
+            key=lambda tool: str(tool["name"]),
+        )
 
     def _get_allowed_root(self) -> Path:
         if self._explicit_allowed_root is not None:
@@ -688,7 +728,8 @@ class LocalMcpServer:
                     "mimeType": "application/json",
                     "text": json.dumps(data, separators=(",", ":"), default=str),
                 }
-            ]
+            ],
+            "_meta": {"cacheable": True, "ttlSeconds": 60},
         }
 
     def _get_prompt(self, name: str, arguments: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -768,7 +809,14 @@ class LocalMcpServer:
             }
         return None
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        progress_token: Optional[str | int] = None,
+        notify: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> dict[str, Any]:
         if not isinstance(arguments, dict):
             err = LocalMcpToolError(
                 "Tool arguments must be a JSON object.",
@@ -828,17 +876,19 @@ class LocalMcpServer:
                 return _tool_result(exc.to_payload(), is_error=True)
 
         # Route any incidental prints inside SDK calls to stderr so stdout stays pure JSON-RPC.
+        _emit_progress(notify, progress_token, 10, f"Running {canonical_name}")
         with contextlib.redirect_stdout(sys.stderr):
             try:
+                result: Optional[dict[str, Any]] = None
                 if canonical_name == "local_vault_summary":
                     summary_data = self._query_csv_vault(
                         days=arguments.get("days", 90),
                         granularity="summary",
                     )
                     summary_data["files"] = self._list_vault_files()
-                    return self._finalize_result(summary_data)
-                if canonical_name == "local_query_csv_vault":
-                    return self._finalize_result(
+                    result = self._finalize_result(summary_data)
+                elif canonical_name == "local_query_csv_vault":
+                    result = self._finalize_result(
                         self._query_csv_vault(
                             repo_name=arguments.get("repo_name"),
                             days=arguments.get("days", 90),
@@ -847,7 +897,7 @@ class LocalMcpServer:
                             cursor=arguments.get("cursor"),
                         )
                     )
-                if canonical_name == "local_fetch_traffic":
+                elif canonical_name == "local_fetch_traffic":
                     token = _require_env_token()
                     repo_name = arguments.get("repo_name")
                     if repo_name:
@@ -873,8 +923,8 @@ class LocalMcpServer:
                                 "truncated": False,
                             },
                         }
-                    return self._finalize_result(payload)
-                if canonical_name == "local_sync_archive":
+                    result = self._finalize_result(payload)
+                elif canonical_name == "local_sync_archive":
                     token = _require_env_token()
                     repo_name = arguments.get("repo_name")
                     if repo_name:
@@ -890,7 +940,7 @@ class LocalMcpServer:
                         output_mode=str(arguments.get("output_mode") or "monthly"),
                         public_only=bool(arguments.get("public_only", True)),
                     )
-                    return self._finalize_result(
+                    result = self._finalize_result(
                         {
                             "synced_rows": rows,
                             "data_dir": str(self.data_dir),
@@ -901,7 +951,7 @@ class LocalMcpServer:
                             },
                         }
                     )
-                if canonical_name == "local_star_history":
+                elif canonical_name == "local_star_history":
                     validate_owner_repo_fn = _resolve_dep("validate_owner_repo")
                     owner, repo = validate_owner_repo_fn(
                         str(arguments.get("owner") or ""),
@@ -913,7 +963,7 @@ class LocalMcpServer:
                     current_stars = safe_int(last_pt.get("stars", last_pt.get("total", 0)))
                     milestones = [10, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000]
                     next_milestone = next((m for m in milestones if m > current_stars), current_stars + 10000)
-                    return self._finalize_result(
+                    result = self._finalize_result(
                         {
                             "repo": f"{owner}/{repo}",
                             "current_stars": current_stars,
@@ -928,8 +978,8 @@ class LocalMcpServer:
                             },
                         }
                     )
-                if canonical_name == "local_repo_analyze":
-                    return self._finalize_result(
+                elif canonical_name == "local_repo_analyze":
+                    result = self._finalize_result(
                         local_analyze_repo(
                             path=arguments.get("path") or ".",
                             days=int(arguments.get("days", 90)),
@@ -941,8 +991,8 @@ class LocalMcpServer:
                             allowed_root=self._get_allowed_root(),
                         )
                     )
-                if canonical_name == "local_gate_check":
-                    return self._finalize_result(
+                elif canonical_name == "local_gate_check":
+                    result = self._finalize_result(
                         local_gate_check(
                             path=arguments.get("path") or ".",
                             base_ref=arguments.get("base_ref"),
@@ -953,16 +1003,16 @@ class LocalMcpServer:
                             allowed_root=self._get_allowed_root(),
                         )
                     )
-                if canonical_name == "local_release_check":
-                    return self._finalize_result(
+                elif canonical_name == "local_release_check":
+                    result = self._finalize_result(
                         local_release_check(
                             path=arguments.get("path") or ".",
                             since_tag=arguments.get("since_tag"),
                             allowed_root=self._get_allowed_root(),
                         )
                     )
-                if canonical_name == "local_repo_audit":
-                    return self._finalize_result(
+                elif canonical_name == "local_repo_audit":
+                    result = self._finalize_result(
                         local_repo_audit(
                             path=arguments.get("path") or ".",
                             days=int(arguments.get("days", 90)),
@@ -970,7 +1020,18 @@ class LocalMcpServer:
                             allowed_root=self._get_allowed_root(),
                         )
                     )
-                if canonical_name == "local_widget_embed":
+                elif canonical_name == "local_test_impact":
+                    result = self._finalize_result(
+                        local_test_impact(
+                            path=arguments.get("path") or ".",
+                            files=arguments.get("files"),
+                            staged=bool(arguments.get("staged", False)),
+                            days=int(arguments.get("days", 90)),
+                            max_tests=int(arguments.get("max_tests", 50)),
+                            allowed_root=self._get_allowed_root(),
+                        )
+                    )
+                elif canonical_name == "local_widget_embed":
                     # Mode-pin legacy aliases so single/batch callers keep strict contracts.
                     if name == "local_build_widget_embed":
                         batch_only = sorted(LOCAL_WIDGET_BATCH_ONLY_KEYS & set(arguments.keys()))
@@ -986,9 +1047,8 @@ class LocalMcpServer:
                                 code="invalid_arguments",
                                 suggestion=f"Provide required parameter 'kind' when calling {name}.",
                             )
-                        return self._finalize_result(self._build_widget_embed(**arguments))
-
-                    if name == "local_build_widget_batch":
+                        result = self._finalize_result(self._build_widget_embed(**arguments))
+                    elif name == "local_build_widget_batch":
                         single_only = sorted(LOCAL_WIDGET_SINGLE_ONLY_KEYS & set(arguments.keys()))
                         if single_only:
                             raise LocalMcpToolError(
@@ -1002,15 +1062,6 @@ class LocalMcpServer:
                                 code="invalid_arguments",
                                 suggestion=f"Provide required parameter 'items' (1 to 30 widget specs) when calling {name}.",
                             )
-
-                    if "items" in arguments:
-                        single_only = sorted(LOCAL_WIDGET_SINGLE_ONLY_KEYS & set(arguments.keys()))
-                        if single_only:
-                            raise LocalMcpToolError(
-                                f"Cannot mix batch 'items' with single-widget parameter(s): {single_only}.",
-                                code="invalid_arguments",
-                                suggestion="Place shared widget options inside 'defaults' or each entry of 'items'.",
-                            )
                         batch_res = self._build_widget_batch(**arguments)
                         text_override: Optional[str] = None
                         if batch_res.get("combined_snippet"):
@@ -1023,22 +1074,47 @@ class LocalMcpServer:
                                     "Errors: " + json.dumps(batch_res["errors"], separators=(",", ":"))
                                 )
                             text_override = "\n".join(lines)
-                        return self._finalize_result(batch_res, text_override=text_override)
+                        result = self._finalize_result(batch_res, text_override=text_override)
+                    elif "items" in arguments:
+                        single_only = sorted(LOCAL_WIDGET_SINGLE_ONLY_KEYS & set(arguments.keys()))
+                        if single_only:
+                            raise LocalMcpToolError(
+                                f"Cannot mix batch 'items' with single-widget parameter(s): {single_only}.",
+                                code="invalid_arguments",
+                                suggestion="Place shared widget options inside 'defaults' or each entry of 'items'.",
+                            )
+                        batch_res = self._build_widget_batch(**arguments)
+                        text_override = None
+                        if batch_res.get("combined_snippet"):
+                            lines = [
+                                f"Built {batch_res['succeeded']}/{batch_res['requested']} widgets.",
+                                batch_res["combined_snippet"],
+                            ]
+                            if batch_res.get("errors"):
+                                lines.append(
+                                    "Errors: " + json.dumps(batch_res["errors"], separators=(",", ":"))
+                                )
+                            text_override = "\n".join(lines)
+                        result = self._finalize_result(batch_res, text_override=text_override)
+                    else:
+                        batch_only = sorted(LOCAL_WIDGET_BATCH_ONLY_KEYS & set(arguments.keys()))
+                        if batch_only:
+                            raise LocalMcpToolError(
+                                f"Batch parameter(s) {batch_only} require 'items' for {name}.",
+                                code="invalid_arguments",
+                                suggestion="Provide 'items' (1 to 30 widget specs) when using batch options.",
+                            )
+                        if not arguments.get("kind"):
+                            raise LocalMcpToolError(
+                                f"Missing required argument 'kind' or 'items' for {name}.",
+                                code="invalid_arguments",
+                                suggestion="Pass 'kind' for a single widget or 'items' for a batch of 1 to 30 widgets.",
+                            )
+                        result = self._finalize_result(self._build_widget_embed(**arguments))
 
-                    batch_only = sorted(LOCAL_WIDGET_BATCH_ONLY_KEYS & set(arguments.keys()))
-                    if batch_only:
-                        raise LocalMcpToolError(
-                            f"Batch parameter(s) {batch_only} require 'items' for {name}.",
-                            code="invalid_arguments",
-                            suggestion="Provide 'items' (1 to 30 widget specs) when using batch options.",
-                        )
-                    if not arguments.get("kind"):
-                        raise LocalMcpToolError(
-                            f"Missing required argument 'kind' or 'items' for {name}.",
-                            code="invalid_arguments",
-                            suggestion="Pass 'kind' for a single widget or 'items' for a batch of 1 to 30 widgets.",
-                        )
-                    return self._finalize_result(self._build_widget_embed(**arguments))
+                if result is not None:
+                    _emit_progress(notify, progress_token, 100, f"Completed {canonical_name}")
+                    return result
             except LocalMcpToolError as exc:
                 return _tool_result(exc.to_payload(), is_error=True)
             except ValueError as exc:
@@ -1057,7 +1133,12 @@ class LocalMcpServer:
         err = LocalMcpToolError(f"Unknown tool: {name}", code="unknown_tool")
         return _tool_result(err.to_payload(), is_error=True)
 
-    def handle_message(self, msg: Any) -> Optional[dict[str, Any]]:
+    def handle_message(
+        self,
+        msg: Any,
+        *,
+        notify: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> Optional[dict[str, Any]]:
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or "method" not in msg:
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
 
@@ -1085,8 +1166,8 @@ class LocalMcpServer:
                     "instructions": (
                         "Local Gitlytics MCP server: query offline CSV vaults with local_vault_summary "
                         "or local_query_csv_vault, run offline pure-Git intelligence with local_repo_analyze, "
-                        "local_gate_check, local_release_check, and local_repo_audit, and generate single or "
-                        "batch README widgets in 1 call via local_widget_embed."
+                        "local_gate_check, local_release_check, local_repo_audit, and local_test_impact, "
+                        "and generate single or batch README widgets in 1 call via local_widget_embed."
                     ),
                 },
             }
@@ -1116,7 +1197,16 @@ class LocalMcpServer:
                 else:
                     err_obj = {"code": -32602, "message": f"Unknown tool: {tool_name}"}
                 return {"jsonrpc": "2.0", "id": req_id, "error": err_obj}
-            return {"jsonrpc": "2.0", "id": req_id, "result": self.call_tool(tool_name, tool_args)}
+            meta = params.get("_meta")
+            raw_token = meta.get("progressToken") if isinstance(meta, dict) else None
+            valid_token = raw_token if _is_valid_progress_token(raw_token) else None
+            result = self.call_tool(
+                tool_name,
+                tool_args,
+                progress_token=valid_token,
+                notify=notify,
+            )
+            return {"jsonrpc": "2.0", "id": req_id, "result": result}
         if method == "resources/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": LOCAL_RESOURCE_DEFINITIONS}}
         if method == "resources/read":
@@ -1191,6 +1281,10 @@ def run_stdio_server(
         exclude_tools=exclude_tools,
     )
 
+    def _send_notification(frame: dict[str, Any]) -> None:
+        out_stream.write(json.dumps(frame, default=str) + "\n")
+        out_stream.flush()
+
     for raw_line in in_stream:
         line = raw_line.strip()
         if not line:
@@ -1215,7 +1309,7 @@ def run_stdio_server(
                 continue
             responses = []
             for item in msg:
-                r = server.handle_message(item)
+                r = server.handle_message(item, notify=_send_notification)
                 if r is not None:
                     responses.append(r)
             if responses:
@@ -1223,7 +1317,7 @@ def run_stdio_server(
                 out_stream.flush()
             continue
 
-        response = server.handle_message(msg)
+        response = server.handle_message(msg, notify=_send_notification)
         if response is not None:
             out_stream.write(json.dumps(response, default=str) + "\n")
             out_stream.flush()

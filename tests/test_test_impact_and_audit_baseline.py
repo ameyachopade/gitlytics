@@ -246,3 +246,83 @@ def test_sarif_related_locations_fingerprints_and_uri_sanitization():
     related_uris = [loc["physicalLocation"]["artifactLocation"]["uri"] for loc in cycle["relatedLocations"]]
     assert related_ids == [1, 2]
     assert related_uris == ["b.py", "c.py"]
+
+    # DEL (0x7f) character rejected in artifact URI
+    del_report = build_sarif_report(
+        {"hotspot_matches": [{"file": "src/bad\x7fname.py", "touches": 3}]},
+        tool_version="0.14.0",
+    )
+    assert del_report["runs"][0]["results"] == []
+
+
+def test_test_impact_quoting_truncation_redos_and_non_ascii_guard(tmp_path: Path):
+    import time
+    from gitlytics.intelligence.test_impact import compute_test_impact, _match_direct_import
+
+    repo = tmp_path / "edge_repo"
+    _init_repo(repo)
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    # Filename with shell metacharacters / spaces
+    weird_test = repo / "tests" / "test_weird $(id).py"
+    weird_test.write_text("from src.mod import VALUE\n\ndef test_ok():\n    assert VALUE == 1\n", encoding="utf-8")
+    # Non-ASCII test file slated for deletion
+    utf_test = repo / "tests" / "test_caf\u00e9.py"
+    utf_test.write_text("def test_c():\n    assert True\n", encoding="utf-8")
+    _commit_all(repo, "init")
+
+    _git(repo, "rm", "tests/test_caf\u00e9.py")
+    res = compute_test_impact(repo, files=["src/mod.py"], staged=True, max_tests=1)
+    assert res["truncated"] is False or res["impacted_count"] == 1
+    assert any("pytest -- " in cmd and "'tests/test_weird $(id).py'" in cmd for cmd in res["suggested_commands"])
+    assert res["test_deletion_guard"]["triggered"] is True
+    assert "tests/test_caf\u00e9.py" in res["test_deletion_guard"]["deleted_tests"]
+
+    # Truncation flag when max_tests < total impacted
+    (repo / "tests" / "test_mod.py").write_text("from src.mod import VALUE\n", encoding="utf-8")
+    _commit_all(repo, "add second test")
+    res_trunc = compute_test_impact(repo, files=["src/mod.py"], max_tests=1)
+    assert res_trunc["truncated"] is True
+    assert res_trunc["impacted_count"] == 1
+
+    # Linear ReDoS guard on whitespace/import-heavy adversarial text
+    evil_py = "from " + ("a " * 3000) + "\n" + "import " + (" " * 5000)
+    evil_js = "import " + ("x " * 3000) + "from 'a'\n"
+    t0 = time.perf_counter()
+    _match_direct_import("tests/test_x.py", evil_py, "src/mod.py")
+    _match_direct_import("src/x.test.ts", evil_js, "src/mod.ts")
+    assert (time.perf_counter() - t0) < 0.2
+
+
+def test_audit_baseline_edge_cases_and_workspace_error_isolation(tmp_path: Path):
+    from gitlytics.cli.audit import compare_audit_baseline, run_workspace_audit
+
+    # Deeply nested JSON triggering RecursionError must raise ValueError
+    deep_path = tmp_path / "deep.json"
+    deep_path.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+    with pytest.raises(ValueError):
+        compare_audit_baseline({"summary": {"agent_readiness_score": 50}}, deep_path)
+
+    # Non-finite float 1e309 must raise ValueError
+    inf_path = tmp_path / "inf.json"
+    inf_path.write_text('{"agent_readiness": {"score": 1e309}}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        compare_audit_baseline({"summary": {"agent_readiness_score": 50}}, inf_path)
+
+    # Workspace audit survives one corrupt child repo (.git file pointing nowhere)
+    ws = tmp_path / "ws_mixed"
+    good = ws / "good_repo"
+    _init_repo(good)
+    (good / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _commit_all(good, "init")
+
+    broken = ws / "broken_repo"
+    broken.mkdir(parents=True)
+    (broken / ".git").write_text("gitdir: /nonexistent/path\n", encoding="utf-8")
+
+    report = run_workspace_audit(ws, days=30, max_repos=10)
+    assert report["repos_audited"] == 1
+    statuses = {r["repo_name"]: r.get("status", "ok") for r in report["repos"]}
+    assert statuses["good_repo"] == "ok"
+    assert statuses["broken_repo"] == "error"

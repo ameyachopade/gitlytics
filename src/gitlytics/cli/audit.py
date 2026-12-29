@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import posixpath
 import secrets
 from collections import Counter
@@ -569,12 +570,17 @@ _WORKSPACE_SKIP_DIRS = frozenset({"node_modules", ".venv", ".git", "__pycache__"
 
 
 def _readiness_score(audit: Mapping[str, Any]) -> int:
-    readiness = audit.get("agent_readiness")
-    if isinstance(readiness, Mapping) and isinstance(readiness.get("score"), (int, float)):
-        return int(readiness["score"])
-    summary = audit.get("summary")
-    if isinstance(summary, Mapping) and isinstance(summary.get("agent_readiness_score"), (int, float)):
-        return int(summary["agent_readiness_score"])
+    for container, key in (
+        (audit.get("agent_readiness"), "score"),
+        (audit.get("summary"), "agent_readiness_score"),
+    ):
+        if isinstance(container, Mapping):
+            val = container.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                continue
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite readiness score: {val!r}.")
+            return int(val)
     return 0
 
 
@@ -628,8 +634,8 @@ def compare_audit_baseline(
         if size > _MAX_BASELINE_BYTES:
             raise ValueError(f"Baseline file exceeds maximum size of 5 MB: {baseline_path!r}.")
         baseline_obj = json.loads(bpath.read_text(encoding="utf-8"))
-    except ValueError:
-        raise
+    except (ValueError, OverflowError, RecursionError) as exc:
+        raise ValueError(f"Invalid baseline JSON: {exc}") from exc
     except OSError as exc:
         raise ValueError(f"Unable to read baseline file: {exc}") from exc
 
@@ -703,21 +709,33 @@ def run_workspace_audit(
             break
 
     repos: list[dict[str, Any]] = []
+    scores: list[int] = []
+    total_unowned = 0
+    total_gods = 0
     for repo_dir in candidates:
-        repos.append(run_repo_audit(repo_dir, days=safe_days, allowed_root=ws_resolved))
+        try:
+            audit_res = run_repo_audit(repo_dir, days=safe_days, allowed_root=ws_resolved)
+            scores.append(_readiness_score(audit_res))
+            summary = audit_res.get("summary") or {}
+            total_unowned += int(summary.get("unowned_hotspots_count", 0))
+            total_gods += int(summary.get("god_modules_count", 0))
+            repos.append(audit_res)
+        except Exception as exc:
+            repos.append(
+                {
+                    "repo_name": repo_dir.name,
+                    "repo": str(repo_dir),
+                    "status": "error",
+                    "error": str(exc),
+                }
+            )
 
-    scores = [
-        _readiness_score(r)
-        for r in repos
-    ]
-    total_unowned = sum(int((r.get("summary") or {}).get("unowned_hotspots_count", 0)) for r in repos)
-    total_gods = sum(int((r.get("summary") or {}).get("god_modules_count", 0)) for r in repos)
-
+    audited_count = len(scores)
     return {
         "workspace_dir": str(ws_resolved),
         "days": safe_days,
-        "repos_audited": len(repos),
-        "avg_readiness_score": round(sum(scores) / len(scores), 1) if scores else None,
+        "repos_audited": audited_count,
+        "avg_readiness_score": round(sum(scores) / audited_count, 1) if scores else None,
         "total_unowned_hotspots": total_unowned,
         "total_god_modules": total_gods,
         "repos": repos,
@@ -741,10 +759,15 @@ def run_audit(args) -> int:
             if want_json:
                 print(json.dumps(ws_result, indent=2))
             else:
+                avg_label = (
+                    "Insufficient data"
+                    if ws_result["avg_readiness_score"] is None
+                    else str(ws_result["avg_readiness_score"])
+                )
                 print(
                     f"## Gitlytics Workspace Audit\n\n"
                     f"- **Repos Audited:** {ws_result['repos_audited']} | "
-                    f"**Avg Readiness:** {ws_result['avg_readiness_score']} | "
+                    f"**Avg Readiness:** {avg_label} | "
                     f"**Unowned Hotspots:** {ws_result['total_unowned_hotspots']} | "
                     f"**God Modules:** {ws_result['total_god_modules']}\n"
                 )

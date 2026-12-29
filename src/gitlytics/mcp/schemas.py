@@ -122,6 +122,7 @@ LOCAL_TOOLSETS: dict[str, tuple[str, ...]] = {
         "local_gate_check",
         "local_release_check",
         "local_repo_audit",
+        "local_test_impact",
     ),
     "widgets": ("local_widget_embed",),
 }
@@ -699,6 +700,59 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "openWorldHint": False,
         },
     },
+    {
+        "name": "local_test_impact",
+        "title": "Map Changed Files to Impacted Tests",
+        "description": (
+            "Map changed or staged source files to impacted local tests using direct imports, "
+            "temporal co-change, and naming matches, and detect deleted or shrunk test files "
+            "offline with zero network calls."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "default": ".",
+                    "description": "Local Git repository path inside the allowed workspace root.",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 200,
+                    "description": "Optional repository-relative file paths to map to impacted tests.",
+                },
+                "staged": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, include staged index changes and evaluate staged test deletions.",
+                },
+                "days": {"type": "integer", "minimum": 1, "maximum": 3650, "default": 90},
+                "max_tests": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            },
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_name": {"type": "string"},
+                "target_files": {"type": "array", "items": {"type": "string"}},
+                "impacted_tests": {"type": "array", "items": {"type": "object"}},
+                "impacted_count": {"type": "integer"},
+                "test_deletion_guard": {"type": "object", "additionalProperties": True},
+                "suggested_commands": {"type": "array", "items": {"type": "string"}},
+                "meta": _META_OUTPUT_SCHEMA,
+            },
+            "required": ["repo_name", "impacted_tests", "impacted_count", "test_deletion_guard"],
+            "additionalProperties": True,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
 ]
 
 LOCAL_TOOL_BY_NAME: dict[str, dict[str, Any]] = {t["name"]: t for t in LOCAL_TOOL_DEFINITIONS}
@@ -712,30 +766,40 @@ LOCAL_RESOURCE_DEFINITIONS: list[dict[str, Any]] = [
         "name": "Local CSV Vault Summary",
         "description": "Offline summary of tracked repositories, date coverage, and 90-day traffic totals in data_dir.",
         "mimeType": "application/json",
+        "annotations": {"cacheable": True, "maxAgeSeconds": 60},
+        "_meta": {"cacheable": True, "ttlSeconds": 60},
     },
     {
         "uri": "gitlytics://local/files",
         "name": "Local CSV Archive Files",
         "description": "List of traffic_*.csv archive files inside data_dir with byte sizes.",
         "mimeType": "application/json",
+        "annotations": {"cacheable": True, "maxAgeSeconds": 60},
+        "_meta": {"cacheable": True, "ttlSeconds": 60},
     },
     {
         "uri": "gitlytics://local/policy",
         "name": "Local Repository Policy (.gitlytics.yml)",
         "description": "Parsed .gitlytics.yml risk-gate rules, forbidden imports, and code_guard settings for the workspace repo.",
         "mimeType": "application/json",
+        "annotations": {"cacheable": True, "maxAgeSeconds": 60},
+        "_meta": {"cacheable": True, "ttlSeconds": 60},
     },
     {
         "uri": "gitlytics://local/agent-readiness",
         "name": "Local Agent Readiness Checklist",
         "description": "Deterministic 0-100 AI-agent readiness score, grade, and instruction-file checklist for the workspace repo.",
         "mimeType": "application/json",
+        "annotations": {"cacheable": True, "maxAgeSeconds": 60},
+        "_meta": {"cacheable": True, "ttlSeconds": 60},
     },
     {
         "uri": "gitlytics://local/codeowners",
         "name": "Local CODEOWNERS Rules",
         "description": "Parsed CODEOWNERS path ownership rules for the workspace repository.",
         "mimeType": "application/json",
+        "annotations": {"cacheable": True, "maxAgeSeconds": 60},
+        "_meta": {"cacheable": True, "ttlSeconds": 60},
     },
 ]
 

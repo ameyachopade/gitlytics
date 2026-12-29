@@ -328,6 +328,156 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit a Mermaid architecture/package dependency graph.",
     )
+    audit_parser.add_argument(
+        "--baseline",
+        default=None,
+        help="Path to a previous audit JSON file to compute baseline deltas.",
+    )
+    audit_parser.add_argument(
+        "--workspace",
+        default=None,
+        help="Directory containing multiple Git repositories to audit together.",
+    )
+
+    # Native coding-agent hook installer and fast offline pre-edit risk check.
+    hook_parser = subparsers.add_parser(
+        "hook",
+        help="Install, remove, or run coding-agent pre-edit risk hooks.",
+    )
+    hook_sub = hook_parser.add_subparsers(
+        dest="hook_command",
+        required=True,
+        help="Hook actions",
+    )
+    hook_install = hook_sub.add_parser(
+        "install",
+        help="Install Gitlytics hooks into coding-agent config files.",
+    )
+    hook_install.add_argument(
+        "--agent",
+        choices=("claude", "codex", "cursor", "all"),
+        required=True,
+        help="Target coding agent (claude, codex, cursor, or all).",
+    )
+    hook_install.add_argument(
+        "--scope",
+        choices=("project", "user"),
+        default="project",
+        help="Install in project config or user home config (default: project).",
+    )
+    hook_install.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show planned changes without modifying files.",
+    )
+    hook_install.add_argument(
+        "--blocking",
+        action="store_true",
+        help="Configure hook command to exit 2 on high/critical risk.",
+    )
+    hook_install.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+
+    hook_remove = hook_sub.add_parser(
+        "remove",
+        help="Remove Gitlytics hooks from coding-agent config files.",
+    )
+    hook_remove.add_argument(
+        "--agent",
+        choices=("claude", "codex", "cursor", "all"),
+        required=True,
+        help="Target coding agent (claude, codex, cursor, or all).",
+    )
+    hook_remove.add_argument(
+        "--scope",
+        choices=("project", "user"),
+        default="project",
+        help="Remove from project config or user home config (default: project).",
+    )
+    hook_remove.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show planned removals without modifying files.",
+    )
+    hook_remove.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+
+    hook_check = hook_sub.add_parser(
+        "check",
+        help="Run a fast offline pre-edit risk check and print JSON to stdout.",
+    )
+    hook_check.add_argument(
+        "--path",
+        default=".",
+        help="Path to the local Git repository (default current directory).",
+    )
+    hook_check.add_argument(
+        "--files",
+        nargs="*",
+        default=None,
+        help="Optional explicit repository-relative target file paths.",
+    )
+    hook_check.add_argument(
+        "--blocking",
+        action="store_true",
+        help="Exit with code 2 when high/critical risk or staged test deletion is detected.",
+    )
+    hook_check.add_argument(
+        "--budget-ms",
+        type=float,
+        default=250.0,
+        help="Soft latency budget in milliseconds (default: 250.0).",
+    )
+
+    # Pure-Git test impact mapper and test-deletion guard.
+    test_impact_parser = subparsers.add_parser(
+        "test-impact",
+        help="Map changed or specified source files to impacted tests using pure Git signals.",
+    )
+    test_impact_parser.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="Path to the local Git repository (default current directory).",
+    )
+    test_impact_parser.add_argument(
+        "--files",
+        nargs="*",
+        default=None,
+        help="Optional explicit repository-relative target file paths.",
+    )
+    test_impact_parser.add_argument(
+        "--staged",
+        action="store_true",
+        default=False,
+        help="Include currently staged Git files.",
+    )
+    test_impact_parser.add_argument(
+        "--days",
+        type=int,
+        default=90,
+        help="Lookback window in days for co-change history (default: 90).",
+    )
+    test_impact_parser.add_argument(
+        "--max-tests",
+        type=int,
+        default=50,
+        help="Maximum number of impacted tests to return (default: 50).",
+    )
+    test_impact_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
 
     # Local stdio MCP server subcommand (privacy-first offline CSV vault + SDK).
     mcp_parser = subparsers.add_parser(

@@ -28,6 +28,7 @@ EXPECTED_CANONICAL_TOOLS = {
     "local_gate_check",
     "local_release_check",
     "local_repo_audit",
+    "local_test_impact",
     "local_widget_embed",
 }
 
@@ -44,6 +45,7 @@ EXPECTED_GIT_TOOLS = {
     "local_gate_check",
     "local_release_check",
     "local_repo_audit",
+    "local_test_impact",
 }
 
 EXPECTED_WIDGET_TOOLS = {"local_widget_embed"}
@@ -85,7 +87,7 @@ def test_tools_list_exposes_10_uniform_canonical_local_tools_without_legacy_dupl
     monkeypatch.delenv("GITLYTICS_MCP_TOOLSETS", raising=False)
     monkeypatch.delenv("GITLYTICS_MCP_EXCLUDE_TOOLS", raising=False)
 
-    assert len(LOCAL_TOOL_DEFINITIONS) == 10
+    assert len(LOCAL_TOOL_DEFINITIONS) == 11
     schema_names = {tool["name"] for tool in LOCAL_TOOL_DEFINITIONS}
     assert schema_names == EXPECTED_CANONICAL_TOOLS
 
@@ -488,7 +490,7 @@ def test_local_mcp_toolsets_cold_import_defers_pandas_and_numpy():
     )
     loaded = json.loads(out)
     assert loaded == {
-        "count": 3,
+        "count": 4,
         "pandas": False,
         "numpy": False,
         "requests": False,

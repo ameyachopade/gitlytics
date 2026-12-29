@@ -16,7 +16,7 @@ def _sanitize_artifact_uri(path: Any) -> str:
     if path is None:
         return ""
     raw = str(path).replace("\\", "/").strip()
-    if not raw or "\x00" in raw or any(ord(ch) < 32 for ch in raw):
+    if not raw or "\x00" in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         return ""
     if "://" in raw or _URI_SCHEME_RE.match(raw):
         return ""
