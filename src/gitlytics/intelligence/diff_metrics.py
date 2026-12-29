@@ -17,26 +17,28 @@ _GIT_DIFF_TIMEOUT_SECONDS = 30
 _SHINGLE_SIZE = 5
 _WHITESPACE_RE = re.compile(r"\s+")
 
+_MAX_ERROR_MASKING_LINE_CHARS = 4096
+
 _PY_EXCEPT_INLINE_SWALLOW_RE = re.compile(
-    r"^except(?:\s+[^:]+)?:\s*(?:pass|\.\.\.)\s*(?:#.*)?$"
+    r"^except(?:\s+[^:]{1,256})?:\s*(?:pass|\.\.\.)\s*(?:#.*)?$"
 )
-_PY_EXCEPT_HEADER_RE = re.compile(r"^except(?:\s+[^:]+)?:\s*(?:#.*)?$")
+_PY_EXCEPT_HEADER_RE = re.compile(r"^except(?:\s+[^:]{1,256})?:\s*(?:#.*)?$")
 _PY_SWALLOW_BODY_RE = re.compile(r"^(?:pass|\.\.\.)\s*(?:#.*)?$")
 _CATCH_INLINE_EMPTY_RE = re.compile(
-    r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?://.*|/\*.*?\*/\s*)?\}"
+    r"\bcatch\s*(?:\([^)]{0,256}\))?\s*\{\s*(?://[^\r\n]{0,256}|/\*.{0,256}?\*/\s*)?\}"
 )
 _CATCH_OPEN_HEADER_RE = re.compile(
-    r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?://.*|/\*.*?\*/\s*)?$"
+    r"\bcatch\s*(?:\([^)]{0,256}\))?\s*\{\s*(?://[^\r\n]{0,256}|/\*.{0,256}?\*/\s*)?$"
 )
 _PROMISE_CATCH_SWALLOW_RE = re.compile(
-    r"\.catch\s*\(\s*(?:\(\s*[^)]*\s*\)|[A-Za-z_$][\w$]*)\s*=>\s*(?:\{\s*\}|null|undefined)\s*\)"
+    r"\.catch\s*\(\s*(?:\(\s*[^)]{0,256}\s*\)|[A-Za-z_$][\w$]{0,64})\s*=>\s*(?:\{\s*\}|null|undefined)\s*\)"
 )
 _GO_IGNORED_ERR_RE = re.compile(r"^_\s*=\s*(?:err|error)\b")
 _GO_EMPTY_IF_ERR_INLINE_RE = re.compile(
-    r"^if\s+err\s*!=\s*nil\s*\{\s*(?://.*|/\*.*?\*/\s*)?\}"
+    r"^if\s+err\s*!=\s*nil\s*\{\s*(?://[^\r\n]{0,256}|/\*.{0,256}?\*/\s*)?\}"
 )
-_GO_IF_ERR_OPEN_RE = re.compile(r"^if\s+err\s*!=\s*nil\s*\{\s*(?://.*)?$")
-_COMMENT_ONLY_RE = re.compile(r"^(?://.*|/\*.*?\*/|#.*)$")
+_GO_IF_ERR_OPEN_RE = re.compile(r"^if\s+err\s*!=\s*nil\s*\{\s*(?://[^\r\n]{0,256})?$")
+_COMMENT_ONLY_RE = re.compile(r"^(?://[^\r\n]{0,256}|/\*.{0,256}?\*/|#[^\r\n]{0,256})$")
 
 
 def _count_error_masking_lines(run: list[str]) -> int:
@@ -44,6 +46,8 @@ def _count_error_masking_lines(run: list[str]) -> int:
     masked = 0
     total = len(run)
     for idx, line in enumerate(run):
+        if len(line) > _MAX_ERROR_MASKING_LINE_CHARS:
+            continue
         if (
             _PY_EXCEPT_INLINE_SWALLOW_RE.match(line)
             or _CATCH_INLINE_EMPTY_RE.search(line)
@@ -55,13 +59,14 @@ def _count_error_masking_lines(run: list[str]) -> int:
             continue
 
         if _PY_EXCEPT_HEADER_RE.match(line) and (idx + 1) < total:
-            if _PY_SWALLOW_BODY_RE.match(run[idx + 1]):
+            next_line = run[idx + 1]
+            if len(next_line) <= _MAX_ERROR_MASKING_LINE_CHARS and _PY_SWALLOW_BODY_RE.match(next_line):
                 masked += 1
                 continue
 
         if _CATCH_OPEN_HEADER_RE.search(line) or _GO_IF_ERR_OPEN_RE.match(line):
             next_idx = idx + 1
-            if next_idx < total and _COMMENT_ONLY_RE.match(run[next_idx]):
+            if next_idx < total and len(run[next_idx]) <= _MAX_ERROR_MASKING_LINE_CHARS and _COMMENT_ONLY_RE.match(run[next_idx]):
                 next_idx += 1
             if next_idx < total and run[next_idx] == "}":
                 masked += 1

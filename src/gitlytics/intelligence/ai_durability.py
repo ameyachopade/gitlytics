@@ -67,10 +67,26 @@ _AGENTIC_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 
-_CODING_AGENT_BOT_RE = re.compile(
-    r"(?:swe|coding|coder|ai[-_ ]dev|agent).*(?:\[bot\]|[-_ ]bot|[-_ ]agent)$",
-    re.IGNORECASE,
+_CODING_AGENT_BOT_SUFFIXES = (
+    "[bot]",
+    "-bot",
+    "_bot",
+    " bot",
+    "-agent",
+    "_agent",
+    " agent",
 )
+_CODING_AGENT_BOT_KEYWORD_RE = re.compile(r"(?:swe|coding|coder|ai[-_ ]dev|agent)", re.IGNORECASE)
+
+
+def _is_coding_agent_bot_login(login: str) -> bool:
+    """Linear-time bounded check for autonomous coding-agent bot logins."""
+    cleaned = (login or "").strip().lower()
+    if not cleaned or len(cleaned) > 256:
+        return False
+    if not cleaned.endswith(_CODING_AGENT_BOT_SUFFIXES):
+        return False
+    return bool(_CODING_AGENT_BOT_KEYWORD_RE.search(cleaned))
 
 _TRAILER_LINE_RE = re.compile(
     r"^[ \t]*(?:co-authored-by|generated-by|authored-by|created-by|agent)[ \t]*:[^\r\n]+$",
@@ -104,22 +120,19 @@ def _is_agentic_pr(
     if str(pr.get("cohort") or "").strip().lower() == "agentic":
         return True
 
-    identity = f"{login} {email}"
-    if _AGENTIC_TOKEN_RE.search(identity) or _CODING_AGENT_BOT_RE.search(login.strip()):
+    identity = f"{login} {email}"[:512]
+    if _AGENTIC_TOKEN_RE.search(identity) or _is_coding_agent_bot_login(login):
         return True
 
-    branch = _extract_pr_branch(pr)
+    branch = _extract_pr_branch(pr)[:256]
     if branch and _AGENTIC_TOKEN_RE.search(branch):
-        return True
-
-    title = str(pr.get("title") or "").strip()
-    if title and _AGENTIC_TOKEN_RE.search(title):
         return True
 
     for sha in _extract_pr_shas(pr):
         c_login, c_email = commit_authors_by_sha.get(sha, ("", ""))
         if c_login or c_email:
-            if _AGENTIC_TOKEN_RE.search(f"{c_login} {c_email}") or _CODING_AGENT_BOT_RE.search(c_login.strip()):
+            c_ident = f"{c_login} {c_email}"[:512]
+            if _AGENTIC_TOKEN_RE.search(c_ident) or _is_coding_agent_bot_login(c_login):
                 return True
 
     for msg in messages:
@@ -412,7 +425,7 @@ def _extract_pr_blast_radius(
             val = _to_float(entry.get("blast_radius"))
         total_importers += max(0.0, val or 0.0)
     if not matched:
-        return 0.0
+        return None
     return total_importers
 
 
@@ -602,7 +615,7 @@ def compute_ai_durability_scorecard(
                     delta_s = ev_ts - merged_ts
                     if delta_s <= 0.0:
                         continue
-                    if delta_s <= window_seconds or (ev_revert and delta_s <= window_seconds):
+                    if delta_s <= window_seconds:
                         reworked = True
                         break
                 if reworked:
