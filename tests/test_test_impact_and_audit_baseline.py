@@ -223,7 +223,7 @@ def test_sarif_related_locations_fingerprints_and_uri_sanitization():
                 {"file": "../escape.py", "touches": 5},
             ],
         },
-        tool_version="0.14.0",
+        tool_version="0.15.0",
     )
     results = report["runs"][0]["results"]
     uris = [r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] for r in results]
@@ -250,7 +250,7 @@ def test_sarif_related_locations_fingerprints_and_uri_sanitization():
     # DEL (0x7f) character rejected in artifact URI
     del_report = build_sarif_report(
         {"hotspot_matches": [{"file": "src/bad\x7fname.py", "touches": 3}]},
-        tool_version="0.14.0",
+        tool_version="0.15.0",
     )
     assert del_report["runs"][0]["results"] == []
 
