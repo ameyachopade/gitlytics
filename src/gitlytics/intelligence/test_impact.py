@@ -24,7 +24,6 @@ _MAX_TEST_FILES_SCANNED = 300
 _MAX_TEST_FILE_BYTES = 128 * 1024
 _MAX_HISTORY_COMMITS = 500
 _SHRINK_MIN_DELETED_LINES = 10
-_COMMIT_MARKER = "__GITLYTICS_COMMIT__"
 
 _TEST_DIR_SEGMENTS = frozenset({"tests", "test", "__tests__", "spec"})
 _JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
