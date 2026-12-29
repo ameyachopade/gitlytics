@@ -126,7 +126,9 @@ The PyPI wheel (`gitlytics`) is strictly focused on **local intelligence, teleme
 | Command | Purpose | Example |
 | :--- | :--- | :--- |
 | `analyze` | Offline Git & AST audit (Tarjan SCC cycles, God Modules, AI Durability, Agent Readiness, CODEOWNERS, DORA) | `gitlytics analyze .` |
-| `audit` | Pure-Git repository audit (agent readiness, CODEOWNERS drift, god modules, package graph, AI durability) | `gitlytics audit .` |
+| `audit` | Pure-Git repository audit (supports `--baseline` and `--workspace` rollups) | `gitlytics audit .` |
+| `hook` | Install, remove, or run opt-in local coding-agent hooks (`install`, `remove`, `check`) | `gitlytics hook install` |
+| `test-impact` | Deterministic local test-impact suggestions for staged or changed files | `gitlytics test-impact --staged` |
 | `gate` | Behavioral + architectural PR risk gate with JSON or SARIF 2.1.0 output | `gitlytics gate --base-ref origin/main --mode blocking --sarif-out gitlytics.sarif` |
 | `release-check` | Pre-release readiness & 5-language AST exported-symbol breaking change check | `gitlytics release-check --since-tag v1.0.0 --json` |
 | `coverage upload` | Upload compact LCOV / Cobertura coverage summary (≤ 50 KB) via OIDC | `gitlytics coverage upload coverage.xml --repo owner/repo` |
@@ -144,10 +146,10 @@ The PyPI wheel (`gitlytics`) is strictly focused on **local intelligence, teleme
 Every module under `gitlytics.intelligence` inspects your checked-out `.git` history and AST without network access:
 
 - **AST Architecture (`architecture.py`)** - Tarjan SCC cyclic dependency detection, God Modules, monorepo import graphs, deterministic Mermaid `.mmd` exports, and `.gitlytics.yml` guardrails (`deny_new_cycles`, `forbidden_imports`).
-- **AI Code Durability (`ai_durability.py`)** - Short-term rework and churn durability signals on recent edits to catch fragile code paths early.
+- **AI Code Durability (`ai_durability.py`)** - 3-cohort rework and diff durability signals on recent edits to catch fragile code paths early.
 - **Agent Readiness (`agent_readiness.py`)** - 0-100 score across `AGENTS.md`, instruction files, setup workflows, `.gitlytics.yml`, `llms.txt`, and cycle/CI hygiene.
 - **CODEOWNERS & Ownership (`codeowners.py`)** - Ownership drift, bus-factor concentration, and active reviewer suggestions.
-- **DORA Delivery Metrics (`dora.py`)** - Deployment frequency, lead time, change-failure signals, and recovery cadence derived from history and releases.
+- **DORA Delivery Metrics (`dora.py`)** - Deployment frequency, lead time, rework rate, change-failure signals, and recovery cadence derived from history and releases.
 - **Hotspot Review Signals** - Frequently changed files with contributor shares and review rationale *(signals, not defect claims)*.
 
 > **Output contract:** data tables and success summaries write to **stdout**; all errors and warnings write to **stderr**. Exit codes: `0` success, `1` runtime/upstream error, `2` invalid input - safe for piping (`gitlytics fetch ... > out.csv`).  
