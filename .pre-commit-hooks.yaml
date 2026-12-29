@@ -3,3 +3,15 @@
   entry: gitlytics gate --staged --mode advisory
   language: python
   pass_filenames: false
+
+- id: gitlytics-gate
+  name: Gitlytics PR and commit risk gate
+  entry: gitlytics gate --staged
+  language: python
+  pass_filenames: false
+
+- id: gitlytics-hook-check
+  name: Gitlytics pre-edit hook check
+  entry: gitlytics hook check
+  language: python
+  pass_filenames: false
