@@ -10,6 +10,7 @@ enforces minimum-sample hygiene, and never emits per-developer rankings.
 
 from __future__ import annotations
 
+import re
 import statistics
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
@@ -45,6 +46,88 @@ _DEPENDENCY_BOT_EMAILS: tuple[str, ...] = (
     "support@dependabot.com",
     "actions@github.com",
 )
+
+_AGENTIC_TOKEN_RE = re.compile(
+    r"(?:^|[\s:/_\-\[\](])(?:"
+    r"devin(?:[-_ ]ai)?|"
+    r"sweep(?:[-_ ]ai)?|"
+    r"copilot[-_ ]swe[-_ ]agent|"
+    r"claude[-_ ]code|"
+    r"codex|"
+    r"jules|"
+    r"openhands|"
+    r"aider[-_ ]bot|"
+    r"aider\[bot\]|"
+    r"cursor[-_ ]?agent|"
+    r"swe[-_ ]agent|"
+    r"coding[-_ ]agent|"
+    r"coder[-_ ]bot|"
+    r"auto[-_ ]coder"
+    r")(?:$|[\s:/_\-\[\])<])",
+    re.IGNORECASE,
+)
+
+_CODING_AGENT_BOT_RE = re.compile(
+    r"(?:swe|coding|coder|ai[-_ ]dev|agent).*(?:\[bot\]|[-_ ]bot|[-_ ]agent)$",
+    re.IGNORECASE,
+)
+
+_TRAILER_LINE_RE = re.compile(
+    r"^[ \t]*(?:co-authored-by|generated-by|authored-by|created-by|agent)[ \t]*:[^\r\n]+$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _extract_pr_branch(pr: Mapping[str, Any]) -> str:
+    for key in ("head_ref", "head_branch", "branch", "source_branch"):
+        val = pr.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    head = pr.get("head")
+    if isinstance(head, Mapping):
+        ref = head.get("ref")
+        if isinstance(ref, str) and ref.strip():
+            return ref.strip()
+    return ""
+
+
+def _is_agentic_pr(
+    pr: Mapping[str, Any],
+    login: str,
+    email: str,
+    messages: Sequence[str],
+    commit_authors_by_sha: Mapping[str, tuple[str, str]],
+) -> bool:
+    """Return True when a non-dependency PR shows autonomous coding-agent authorship."""
+    if pr.get("agentic") is True or pr.get("is_agentic") is True:
+        return True
+    if str(pr.get("cohort") or "").strip().lower() == "agentic":
+        return True
+
+    identity = f"{login} {email}"
+    if _AGENTIC_TOKEN_RE.search(identity) or _CODING_AGENT_BOT_RE.search(login.strip()):
+        return True
+
+    branch = _extract_pr_branch(pr)
+    if branch and _AGENTIC_TOKEN_RE.search(branch):
+        return True
+
+    title = str(pr.get("title") or "").strip()
+    if title and _AGENTIC_TOKEN_RE.search(title):
+        return True
+
+    for sha in _extract_pr_shas(pr):
+        c_login, c_email = commit_authors_by_sha.get(sha, ("", ""))
+        if c_login or c_email:
+            if _AGENTIC_TOKEN_RE.search(f"{c_login} {c_email}") or _CODING_AGENT_BOT_RE.search(c_login.strip()):
+                return True
+
+    for msg in messages:
+        for match in _TRAILER_LINE_RE.finditer(msg):
+            if _AGENTIC_TOKEN_RE.search(match.group(0)):
+                return True
+
+    return False
 
 
 def _normalize_path(path: str) -> str:
@@ -403,27 +486,26 @@ def compute_ai_durability_scorecard(
     for events in commit_events_by_file.values():
         events.sort(key=lambda item: item[0])
 
+    def _new_bucket() -> dict[str, Any]:
+        return {
+            "pr_count": 0,
+            "cycle_hours": [],
+            "rework_hits": 0,
+            "rework_total": 0,
+            "ci_passed": 0,
+            "ci_total": 0,
+            "blast_radii": [],
+            "tools": {},
+        }
+
     cohorts_raw: dict[str, dict[str, Any]] = {
-        "ai_assisted": {
-            "pr_count": 0,
-            "cycle_hours": [],
-            "rework_hits": 0,
-            "rework_total": 0,
-            "ci_passed": 0,
-            "ci_total": 0,
-            "blast_radii": [],
-            "tools": {},
-        },
-        "human_only": {
-            "pr_count": 0,
-            "cycle_hours": [],
-            "rework_hits": 0,
-            "rework_total": 0,
-            "ci_passed": 0,
-            "ci_total": 0,
-            "blast_radii": [],
-            "tools": {},
-        },
+        "ai_assisted": _new_bucket(),
+        "human_only": _new_bucket(),
+    }
+    three_cohorts_raw: dict[str, dict[str, Any]] = {
+        "agentic": _new_bucket(),
+        "ai_assisted": _new_bucket(),
+        "unassisted": _new_bucket(),
     }
     module_stats: dict[str, dict[str, int]] = {}
     excluded_bot_pr_count = 0
@@ -436,27 +518,51 @@ def compute_ai_durability_scorecard(
             unmerged_pr_count += 1
             continue
 
+        login, email = _extract_pr_author(pr)
         cohort_key, tools = _classify_pr_cohort(
             pr, commit_messages_by_sha, commit_authors_by_sha
         )
-        if cohort_key == "excluded_bot":
+        pr_messages = _extract_pr_messages(pr, commit_messages_by_sha)
+        is_dep_bot = _is_dependency_bot(login, email)
+        is_agentic = (not is_dep_bot) and _is_agentic_pr(
+            pr, login, email, pr_messages, commit_authors_by_sha
+        )
+
+        if is_dep_bot:
+            excluded_bot_pr_count += 1
+            continue
+        if cohort_key == "excluded_bot" and not is_agentic:
             excluded_bot_pr_count += 1
             continue
 
+        if is_agentic:
+            cohort_key = "ai_assisted"
+            three_key = "agentic"
+        elif cohort_key == "ai_assisted":
+            three_key = "ai_assisted"
+        else:
+            three_key = "unassisted"
+
         bucket = cohorts_raw[cohort_key]
+        three_bucket = three_cohorts_raw[three_key]
         bucket["pr_count"] += 1
+        three_bucket["pr_count"] += 1
         for tool in tools:
             bucket["tools"][tool] = bucket["tools"].get(tool, 0) + 1
+            three_bucket["tools"][tool] = three_bucket["tools"].get(tool, 0) + 1
 
         cycle = _extract_pr_cycle_hours(pr)
         if cycle is not None:
             bucket["cycle_hours"].append(cycle)
+            three_bucket["cycle_hours"].append(cycle)
 
         ci_first_pass = _extract_pr_ci_first_pass(pr)
         if ci_first_pass is not None:
             bucket["ci_total"] += 1
+            three_bucket["ci_total"] += 1
             if ci_first_pass:
                 bucket["ci_passed"] += 1
+                three_bucket["ci_passed"] += 1
 
         pr_files = _extract_pr_files(pr, commit_files_by_sha)
         pr_shas = _extract_pr_shas(pr)
@@ -465,11 +571,13 @@ def compute_ai_durability_scorecard(
         blast = _extract_pr_blast_radius(pr, pr_files, normalized_ast)
         if blast is not None:
             bucket["blast_radii"].append(blast)
+            three_bucket["blast_radii"].append(blast)
 
         explicit_rework = pr.get("reworked_14d")
         if pr_files and merged_ts is not None and commit_events_by_file:
             for path in pr_files:
                 bucket["rework_total"] += 1
+                three_bucket["rework_total"] += 1
                 mod = _module_for_path(path)
                 mstat = module_stats.setdefault(
                     mod,
@@ -499,14 +607,17 @@ def compute_ai_durability_scorecard(
                         break
                 if reworked:
                     bucket["rework_hits"] += 1
+                    three_bucket["rework_hits"] += 1
                     if cohort_key == "ai_assisted":
                         mstat["ai_rework_touches"] += 1
                     else:
                         mstat["human_rework_touches"] += 1
         elif isinstance(explicit_rework, bool):
             bucket["rework_total"] += 1
+            three_bucket["rework_total"] += 1
             if explicit_rework:
                 bucket["rework_hits"] += 1
+                three_bucket["rework_hits"] += 1
             for path in pr_files:
                 mod = _module_for_path(path)
                 mstat = module_stats.setdefault(
@@ -577,6 +688,54 @@ def compute_ai_durability_scorecard(
     ai_summary = _summarize_cohort("ai_assisted")
     human_summary = _summarize_cohort("human_only")
 
+    def _summarize_three_cohort(key: str) -> dict[str, Any]:
+        raw = three_cohorts_raw[key]
+        count = raw["pr_count"]
+        insufficient_sample = count < safe_min
+        if insufficient_sample:
+            return {
+                "pr_count": count,
+                "rework_14d_pct": None,
+                "median_cycle_hours": None,
+                "ci_first_pass_pct": None,
+                "avg_ast_blast_radius": None,
+                "insufficient_sample": True,
+            }
+        median_cycle = (
+            round(float(statistics.median(raw["cycle_hours"])), 2)
+            if raw["cycle_hours"]
+            else None
+        )
+        rework_pct = (
+            round((raw["rework_hits"] / raw["rework_total"]) * 100.0, 1)
+            if raw["rework_total"] > 0
+            else None
+        )
+        ci_pct = (
+            round((raw["ci_passed"] / raw["ci_total"]) * 100.0, 1)
+            if raw["ci_total"] > 0
+            else None
+        )
+        avg_blast = (
+            round(sum(raw["blast_radii"]) / len(raw["blast_radii"]), 2)
+            if raw["blast_radii"]
+            else None
+        )
+        return {
+            "pr_count": count,
+            "rework_14d_pct": rework_pct,
+            "median_cycle_hours": median_cycle,
+            "ci_first_pass_pct": ci_pct,
+            "avg_ast_blast_radius": avg_blast,
+            "insufficient_sample": False,
+        }
+
+    cohorts_summary = {
+        "agentic": _summarize_three_cohort("agentic"),
+        "ai_assisted": _summarize_three_cohort("ai_assisted"),
+        "unassisted": _summarize_three_cohort("unassisted"),
+    }
+
     def _diff_metric(metric: str, digits: int = 2) -> Optional[float]:
         if not sufficient:
             return None
@@ -641,6 +800,7 @@ def compute_ai_durability_scorecard(
         "unmerged_pr_count": unmerged_pr_count,
         "ai_assisted": ai_summary,
         "human_only": human_summary,
+        "cohorts": cohorts_summary,
         "delta": delta,
         "ai_tools_breakdown": dict(
             sorted(cohorts_raw["ai_assisted"]["tools"].items(), key=lambda kv: (-kv[1], kv[0]))
