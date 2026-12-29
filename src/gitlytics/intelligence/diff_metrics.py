@@ -17,6 +17,62 @@ _GIT_DIFF_TIMEOUT_SECONDS = 30
 _SHINGLE_SIZE = 5
 _WHITESPACE_RE = re.compile(r"\s+")
 
+_MAX_ERROR_MASKING_LINE_CHARS = 4096
+
+_PY_EXCEPT_INLINE_SWALLOW_RE = re.compile(
+    r"^except(?:\s+[^:]{1,256})?:\s*(?:pass|\.\.\.)\s*(?:#.*)?$"
+)
+_PY_EXCEPT_HEADER_RE = re.compile(r"^except(?:\s+[^:]{1,256})?:\s*(?:#.*)?$")
+_PY_SWALLOW_BODY_RE = re.compile(r"^(?:pass|\.\.\.)\s*(?:#.*)?$")
+_CATCH_INLINE_EMPTY_RE = re.compile(
+    r"\bcatch\s*(?:\([^)]{0,256}\))?\s*\{\s*(?://[^\r\n]{0,256}|/\*.{0,256}?\*/\s*)?\}"
+)
+_CATCH_OPEN_HEADER_RE = re.compile(
+    r"\bcatch\s*(?:\([^)]{0,256}\))?\s*\{\s*(?://[^\r\n]{0,256}|/\*.{0,256}?\*/\s*)?$"
+)
+_PROMISE_CATCH_SWALLOW_RE = re.compile(
+    r"\.catch\s*\(\s*(?:\(\s*[^)]{0,256}\s*\)|[A-Za-z_$][\w$]{0,64})\s*=>\s*(?:\{\s*\}|null|undefined)\s*\)"
+)
+_GO_IGNORED_ERR_RE = re.compile(r"^_\s*=\s*(?:err|error)\b")
+_GO_EMPTY_IF_ERR_INLINE_RE = re.compile(
+    r"^if\s+err\s*!=\s*nil\s*\{\s*(?://[^\r\n]{0,256}|/\*.{0,256}?\*/\s*)?\}"
+)
+_GO_IF_ERR_OPEN_RE = re.compile(r"^if\s+err\s*!=\s*nil\s*\{\s*(?://[^\r\n]{0,256})?$")
+_COMMENT_ONLY_RE = re.compile(r"^(?://[^\r\n]{0,256}|/\*.{0,256}?\*/|#[^\r\n]{0,256})$")
+
+
+def _count_error_masking_lines(run: list[str]) -> int:
+    """Count empty or swallowed error-handling patterns within a normalized added run."""
+    masked = 0
+    total = len(run)
+    for idx, line in enumerate(run):
+        if len(line) > _MAX_ERROR_MASKING_LINE_CHARS:
+            continue
+        if (
+            _PY_EXCEPT_INLINE_SWALLOW_RE.match(line)
+            or _CATCH_INLINE_EMPTY_RE.search(line)
+            or _PROMISE_CATCH_SWALLOW_RE.search(line)
+            or _GO_IGNORED_ERR_RE.match(line)
+            or _GO_EMPTY_IF_ERR_INLINE_RE.match(line)
+        ):
+            masked += 1
+            continue
+
+        if _PY_EXCEPT_HEADER_RE.match(line) and (idx + 1) < total:
+            next_line = run[idx + 1]
+            if len(next_line) <= _MAX_ERROR_MASKING_LINE_CHARS and _PY_SWALLOW_BODY_RE.match(next_line):
+                masked += 1
+                continue
+
+        if _CATCH_OPEN_HEADER_RE.search(line) or _GO_IF_ERR_OPEN_RE.match(line):
+            next_idx = idx + 1
+            if next_idx < total and len(run[next_idx]) <= _MAX_ERROR_MASKING_LINE_CHARS and _COMMENT_ONLY_RE.match(run[next_idx]):
+                next_idx += 1
+            if next_idx < total and run[next_idx] == "}":
+                masked += 1
+
+    return masked
+
 
 def _run_git_diff(repo_dir: Path, args: list[str]) -> str:
     """Execute a read-only git diff/log subprocess safely without a shell."""
@@ -228,6 +284,8 @@ def analyze_local_diff_maintainability(
         "moved_refactored_pct": 0.0,
         "copy_pasted_block_pct": 0.0,
         "legacy_maintenance_pct": 0.0,
+        "error_masking_delta_pct": 0.0,
+        "block_duplication_per_1k": 0.0,
     }
     if not _has_head(resolved):
         return empty_payload
@@ -263,6 +321,9 @@ def analyze_local_diff_maintainability(
     moved_refactored_lines = 0
     copy_pasted_lines = 0
     legacy_maintenance_lines = 0
+    source_lines_added = 0
+    source_copy_pasted_lines = 0
+    error_masking_lines = 0
 
     for commit in parsed_commits:
         eligible_files: list[dict[str, Any]] = []
@@ -272,9 +333,11 @@ def analyze_local_diff_maintainability(
             path = file_diff["path"]
             if not path or file_diff["is_binary"]:
                 continue
-            if classify_file_bucket(path) == "generated_vendor":
+            bucket = classify_file_bucket(path)
+            if bucket == "generated_vendor":
                 skipped_generated_files += 1
                 continue
+            file_diff["_bucket"] = bucket
             eligible_files.append(file_diff)
             analyzed_files.add(path)
 
@@ -290,6 +353,7 @@ def analyze_local_diff_maintainability(
             is_rename = bool(file_diff["is_rename"])
             is_copy = bool(file_diff["is_copy"])
             is_existing_file = not bool(file_diff["is_new_file"]) and not is_copy
+            is_source = file_diff.get("_bucket") == "source_code"
 
             # Under `git log -M -C`, copied/renamed files emit carried-over lines as
             # context lines rather than '+' lines. Classify them as moved if deleted
@@ -298,6 +362,8 @@ def analyze_local_diff_maintainability(
                 for run in file_diff["context_runs"]:
                     run_len = len(run)
                     lines_added += run_len
+                    if is_source:
+                        source_lines_added += run_len
                     moved_mask = [is_rename] * run_len
                     if not is_rename and run_len >= _SHINGLE_SIZE:
                         for idx in range(run_len - _SHINGLE_SIZE + 1):
@@ -310,11 +376,17 @@ def analyze_local_diff_maintainability(
                     file_moved = sum(1 for flag in moved_mask if flag)
                     moved_refactored_lines += file_moved
                     if is_copy:
-                        copy_pasted_lines += run_len - file_moved
+                        copied_here = run_len - file_moved
+                        copy_pasted_lines += copied_here
+                        if is_source:
+                            source_copy_pasted_lines += copied_here
 
             for run in file_diff["added_runs"]:
                 run_len = len(run)
                 lines_added += run_len
+                if is_source:
+                    source_lines_added += run_len
+                    error_masking_lines += _count_error_masking_lines(run)
                 moved_mask = [is_rename] * run_len
                 copy_mask = [False] * run_len
 
@@ -343,6 +415,8 @@ def analyze_local_diff_maintainability(
                 file_copied = sum(1 for flag in copy_mask if flag)
                 moved_refactored_lines += file_moved
                 copy_pasted_lines += file_copied
+                if is_source:
+                    source_copy_pasted_lines += file_copied
                 if is_existing_file:
                     # Non-moved edits to already existing files count toward ongoing maintenance.
                     legacy_maintenance_lines += max(0, run_len - file_moved)
@@ -369,6 +443,12 @@ def analyze_local_diff_maintainability(
         else 0.0,
         "legacy_maintenance_pct": round(legacy_maintenance_lines / total_churn * 100.0, 1)
         if total_churn
+        else 0.0,
+        "error_masking_delta_pct": round(min(100.0, error_masking_lines / source_lines_added * 100.0), 2)
+        if source_lines_added
+        else 0.0,
+        "block_duplication_per_1k": round(source_copy_pasted_lines / source_lines_added * 1000.0, 1)
+        if source_lines_added
         else 0.0,
     }
 

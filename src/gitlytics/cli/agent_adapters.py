@@ -135,6 +135,8 @@ def _backup_once(path: Path) -> None:
     if not path.exists():
         return
     bak_path = path.with_name(f"{path.name}.gitlytics.bak")
+    if bak_path.is_symlink():
+        raise ValueError(f"Refusing to write backup through symlink: {bak_path}")
     if not bak_path.exists():
         shutil.copy2(path, bak_path)
 

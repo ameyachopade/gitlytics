@@ -23,12 +23,30 @@ _REVERT_OR_HOTFIX_RE = re.compile(
     r"\b(?:revert(?:ed|ing)?|hotfix|rollback|roll\s*back|emergency\s*fix)\b",
     re.IGNORECASE,
 )
+_DEPLOY_REWORK_RE = re.compile(
+    r"(?:^|[\s:/_\-.])(?:revert(?:ed|ing)?|hotfix|rollback|roll\s*back|rolled[-_\s]*back|emergency\s*fix)(?:$|[\s:/_\-.])",
+    re.IGNORECASE,
+)
 _BAND_TO_RANK = {
     "Low": 1,
     "Medium": 2,
     "High": 3,
     "Elite": 4,
 }
+_BAND_TO_SCORE_10 = {
+    "Elite": 10.0,
+    "High": 7.5,
+    "Medium": 5.0,
+    "Low": 2.5,
+}
+_CLASSIC_DORA_METRICS = (
+    "deployment_frequency",
+    "lead_time",
+    "change_failure_rate",
+    "mttr",
+)
+_THROUGHPUT_METRICS = ("deployment_frequency", "lead_time", "mttr")
+_STABILITY_METRICS = ("change_failure_rate", "deployment_rework_rate")
 
 
 def _parse_utc(value: Any) -> Optional[datetime]:
@@ -103,11 +121,41 @@ def _band_mttr(minutes: Optional[float]) -> str:
     return "Low"
 
 
+def _band_deployment_rework_rate(pct: Optional[float]) -> str:
+    if pct is None:
+        return "Insufficient Data"
+    if pct <= 5.0:
+        return "Elite"
+    if pct <= 15.0:
+        return "High"
+    if pct <= 30.0:
+        return "Medium"
+    return "Low"
+
+
+def _is_rework_text(text: str) -> bool:
+    if not text:
+        return False
+    return bool(_REVERT_OR_HOTFIX_RE.search(text) or _DEPLOY_REWORK_RE.search(text))
+
+
+def _factor_score_10(metric_bands: Mapping[str, str], keys: Sequence[str]) -> tuple[Optional[float], Optional[float]]:
+    scores = [
+        _BAND_TO_SCORE_10[metric_bands[key]]
+        for key in keys
+        if metric_bands.get(key) in _BAND_TO_SCORE_10
+    ]
+    if not scores:
+        return None, None
+    raw_mean = sum(scores) / float(len(scores))
+    return raw_mean, round(raw_mean, 1)
+
+
 def _overall_band(metric_bands: Mapping[str, str]) -> str:
     ranks = [
-        _BAND_TO_RANK[band]
-        for band in metric_bands.values()
-        if band in _BAND_TO_RANK
+        _BAND_TO_RANK[metric_bands[key]]
+        for key in _CLASSIC_DORA_METRICS
+        if metric_bands.get(key) in _BAND_TO_RANK
     ]
     if not ranks:
         return "Insufficient Data"
@@ -172,7 +220,7 @@ def _normalize_deployments(deployments: Sequence[Mapping[str, Any]]) -> list[dic
         raw_status = str(item.get("status") or item.get("state") or "success").strip().lower()
         if raw_status in _SUCCESS_STATES:
             outcome = "success"
-        elif raw_status in _FAILURE_STATES:
+        elif raw_status in _FAILURE_STATES or _is_rework_text(raw_status):
             outcome = "failure"
         else:
             continue
@@ -187,6 +235,9 @@ def _normalize_deployments(deployments: Sequence[Mapping[str, Any]]) -> list[dic
                     or ""
                 ).strip(),
                 "outcome": outcome,
+                "description": str(item.get("description") or "").strip(),
+                "ref": str(item.get("ref") or item.get("branch") or "").strip(),
+                "raw_status": raw_status,
             }
         )
     return normalized
@@ -214,6 +265,9 @@ def _normalize_releases(releases: Sequence[Mapping[str, Any]]) -> list[dict[str,
             ).strip(),
             "outcome": "success",
             "tag_name": str(item.get("tag_name") or item.get("name") or "").strip(),
+            "description": str(item.get("description") or item.get("body") or "").strip(),
+            "ref": str(item.get("ref") or item.get("target_commitish") or "").strip(),
+            "raw_status": "",
         }
         if item.get("prerelease") is True:
             prereleases.append(record)
@@ -274,12 +328,17 @@ def compute_dora_metrics(
             "deployment_frequency_per_week": None,
             "lead_time_hours": None,
             "change_failure_rate_pct": None,
+            "deployment_rework_rate_pct": None,
             "mttr_minutes": None,
             "band": "Insufficient Data",
+            "throughput_score": None,
+            "stability_score": None,
+            "overall_score_10": None,
             "metric_bands": {
                 "deployment_frequency": "Insufficient Data",
                 "lead_time": "Insufficient Data",
                 "change_failure_rate": "Insufficient Data",
+                "deployment_rework_rate": "Insufficient Data",
                 "mttr": "Insufficient Data",
             },
             "counts": {
@@ -344,10 +403,10 @@ def compute_dora_metrics(
 
     # Change failure rate: failed deployments plus successful deployments followed
     # within 24 hours by a revert or hotfix commit attributed to the most recent deploy.
+    max_revert_window_s = 24.0 * 3600.0
     revert_attributed_indices: set[int] = set()
     if successful_events and parsed_commits:
         success_times = [ev["dt"] for ev in successful_events]
-        max_revert_window_s = 24.0 * 3600.0
         for commit_dt, _, message in parsed_commits:
             if not _REVERT_OR_HOTFIX_RE.search(message):
                 continue
@@ -365,6 +424,45 @@ def compute_dora_metrics(
     total_failures = min(total_deploys, failed_count + revert_failure_count)
     change_failure_rate_pct = (
         round((total_failures / float(total_deploys)) * 100.0, 1)
+        if total_deploys > 0
+        else None
+    )
+
+    # Deployment rework rate: window deployments representing rollback/hotfix/revert
+    # metadata, commit message signals, or immediately followed within 24h by rework.
+    commit_message_by_sha: dict[str, str] = {}
+    for _, commit_sha, message in parsed_commits:
+        if commit_sha and message:
+            existing_msg = commit_message_by_sha.get(commit_sha, "")
+            commit_message_by_sha[commit_sha] = f"{existing_msg}\n{message}" if existing_msg else message
+
+    explicit_rework_indices: set[int] = set()
+    for ev_idx, ev in enumerate(events):
+        fields = (
+            ev.get("environment", ""),
+            ev.get("description", ""),
+            ev.get("ref", ""),
+            ev.get("raw_status", ""),
+            ev.get("tag_name", ""),
+            commit_message_by_sha.get(ev.get("sha", ""), ""),
+        )
+        if any(_is_rework_text(field) for field in fields if field):
+            explicit_rework_indices.add(ev_idx)
+
+    rework_indices: set[int] = set(explicit_rework_indices)
+    success_event_indices = [i for i, ev in enumerate(events) if ev["outcome"] == "success"]
+    for succ_idx in revert_attributed_indices:
+        if 0 <= succ_idx < len(success_event_indices):
+            rework_indices.add(success_event_indices[succ_idx])
+
+    for ev_idx in range(len(events) - 1):
+        if (ev_idx + 1) in explicit_rework_indices:
+            delta_s = (events[ev_idx + 1]["dt"] - events[ev_idx]["dt"]).total_seconds()
+            if 0.0 < delta_s <= max_revert_window_s:
+                rework_indices.add(ev_idx)
+
+    deployment_rework_rate_pct = (
+        round(min(100.0, (len(rework_indices) / float(total_deploys)) * 100.0), 1)
         if total_deploys > 0
         else None
     )
@@ -393,8 +491,18 @@ def compute_dora_metrics(
         "deployment_frequency": _band_deployment_frequency(deployment_frequency_per_week),
         "lead_time": _band_lead_time(lead_time_hours),
         "change_failure_rate": _band_change_failure_rate(change_failure_rate_pct),
+        "deployment_rework_rate": _band_deployment_rework_rate(deployment_rework_rate_pct),
         "mttr": _band_mttr(mttr_minutes),
     }
+
+    throughput_raw, throughput_score = _factor_score_10(metric_bands, _THROUGHPUT_METRICS)
+    stability_raw, stability_score = _factor_score_10(metric_bands, _STABILITY_METRICS)
+    available_factors = [val for val in (throughput_raw, stability_raw) if val is not None]
+    overall_score_10 = (
+        round(sum(available_factors) / float(len(available_factors)), 1)
+        if available_factors
+        else None
+    )
 
     return {
         "provenance": provenance,
@@ -403,8 +511,12 @@ def compute_dora_metrics(
         "deployment_frequency_per_week": deployment_frequency_per_week,
         "lead_time_hours": lead_time_hours,
         "change_failure_rate_pct": change_failure_rate_pct,
+        "deployment_rework_rate_pct": deployment_rework_rate_pct,
         "mttr_minutes": mttr_minutes,
         "band": _overall_band(metric_bands),
+        "throughput_score": throughput_score,
+        "stability_score": stability_score,
+        "overall_score_10": overall_score_10,
         "metric_bands": metric_bands,
         "counts": {
             "total_deployments": total_deploys,

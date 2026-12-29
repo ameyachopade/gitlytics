@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import posixpath
 import secrets
 from collections import Counter
@@ -564,28 +565,249 @@ def render_audit_markdown(audit_result: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+_MAX_BASELINE_BYTES = 5 * 1024 * 1024
+_WORKSPACE_SKIP_DIRS = frozenset({"node_modules", ".venv", ".git", "__pycache__"})
+
+
+def _readiness_score(audit: Mapping[str, Any]) -> int:
+    for container, key in (
+        (audit.get("agent_readiness"), "score"),
+        (audit.get("summary"), "agent_readiness_score"),
+    ):
+        if isinstance(container, Mapping):
+            val = container.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                continue
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite readiness score: {val!r}.")
+            return int(val)
+    return 0
+
+
+def _unowned_hotspot_set(audit: Mapping[str, Any]) -> set[str]:
+    drift = audit.get("codeowners_drift") or {}
+    out: set[str] = set()
+    for item in drift.get("unowned_hotspots") or ():
+        if isinstance(item, Mapping) and item.get("file"):
+            out.add(str(item["file"]))
+        elif isinstance(item, str) and item:
+            out.add(item)
+    return out
+
+
+def _god_module_set(audit: Mapping[str, Any]) -> set[str]:
+    out: set[str] = set()
+    for item in audit.get("god_modules") or ():
+        if isinstance(item, Mapping) and item.get("file"):
+            out.add(str(item["file"]))
+        elif isinstance(item, str) and item:
+            out.add(item)
+    return out
+
+
+def _package_cycle_set(audit: Mapping[str, Any]) -> set[str]:
+    pkg_graph = audit.get("monorepo_package_graph") or {}
+    out: set[str] = set()
+    for cycle in pkg_graph.get("cycles") or ():
+        if isinstance(cycle, (list, tuple)) and cycle:
+            out.add(" -> ".join(str(node) for node in cycle))
+        elif isinstance(cycle, str) and cycle:
+            out.add(cycle)
+    return out
+
+
+def compare_audit_baseline(
+    current_audit: Mapping[str, Any],
+    baseline_path: str | Path,
+) -> dict[str, Any]:
+    """Compare a current audit result against a saved baseline JSON file."""
+    raw = str(baseline_path)
+    if not raw or "\x00" in raw:
+        raise ValueError(f"Invalid baseline path: {baseline_path!r}.")
+    bpath = Path(raw)
+    if bpath.is_symlink():
+        raise ValueError(f"Baseline path must not be a symlink: {baseline_path!r}.")
+    if not bpath.exists() or not bpath.is_file():
+        raise ValueError(f"Baseline file does not exist or is not a regular file: {baseline_path!r}.")
+    try:
+        size = bpath.stat().st_size
+        if size > _MAX_BASELINE_BYTES:
+            raise ValueError(f"Baseline file exceeds maximum size of 5 MB: {baseline_path!r}.")
+        baseline_obj = json.loads(bpath.read_text(encoding="utf-8"))
+    except (ValueError, OverflowError, RecursionError) as exc:
+        raise ValueError(f"Invalid baseline JSON: {exc}") from exc
+    except OSError as exc:
+        raise ValueError(f"Unable to read baseline file: {exc}") from exc
+
+    if not isinstance(baseline_obj, Mapping):
+        raise ValueError("Baseline JSON must contain an object.")
+
+    cur_score = _readiness_score(current_audit)
+    base_score = _readiness_score(baseline_obj)
+    cur_unowned = _unowned_hotspot_set(current_audit)
+    base_unowned = _unowned_hotspot_set(baseline_obj)
+    cur_gods = _god_module_set(current_audit)
+    base_gods = _god_module_set(baseline_obj)
+    cur_cycles = _package_cycle_set(current_audit)
+    base_cycles = _package_cycle_set(baseline_obj)
+
+    new_unowned = sorted(cur_unowned - base_unowned)
+    resolved_unowned = sorted(base_unowned - cur_unowned)
+    new_gods = sorted(cur_gods - base_gods)
+    resolved_gods = sorted(base_gods - cur_gods)
+    new_cycles = sorted(cur_cycles - base_cycles)
+    resolved_cycles = sorted(base_cycles - cur_cycles)
+    score_delta = cur_score - base_score
+
+    return {
+        "baseline_path": str(bpath),
+        "readiness_score_delta": score_delta,
+        "new_unowned_hotspots": new_unowned,
+        "resolved_unowned_hotspots": resolved_unowned,
+        "new_god_modules": new_gods,
+        "resolved_god_modules": resolved_gods,
+        "new_package_cycles": new_cycles,
+        "resolved_package_cycles": resolved_cycles,
+        "regressed": bool(score_delta < 0 or new_unowned or new_gods or new_cycles),
+    }
+
+
+def run_workspace_audit(
+    workspace_dir: str | Path,
+    *,
+    days: int = 90,
+    max_repos: int = 20,
+) -> dict[str, Any]:
+    """Discover and audit direct child Git repositories inside a workspace directory."""
+    raw = str(workspace_dir)
+    if not raw or "\x00" in raw or raw.strip().startswith("-"):
+        raise ValueError(f"Invalid workspace directory: {workspace_dir!r}.")
+    ws_path = Path(raw)
+    if not ws_path.exists() or not ws_path.is_dir():
+        raise ValueError(f"Workspace directory does not exist: {workspace_dir!r}.")
+
+    ws_resolved = ws_path.resolve()
+    safe_days = max(1, min(int(days), 3650))
+    cap = max(1, min(int(max_repos), 50))
+
+    candidates: list[Path] = []
+    for entry in sorted(ws_resolved.iterdir(), key=lambda p: p.name.lower()):
+        if entry.name in _WORKSPACE_SKIP_DIRS:
+            continue
+        if entry.is_symlink():
+            try:
+                if not entry.resolve().is_relative_to(ws_resolved):
+                    continue
+            except OSError:
+                continue
+        if not entry.is_dir():
+            continue
+        git_marker = entry / ".git"
+        if git_marker.is_dir() or git_marker.is_file():
+            candidates.append(entry)
+        if len(candidates) >= cap:
+            break
+
+    repos: list[dict[str, Any]] = []
+    scores: list[int] = []
+    total_unowned = 0
+    total_gods = 0
+    for repo_dir in candidates:
+        try:
+            audit_res = run_repo_audit(repo_dir, days=safe_days, allowed_root=ws_resolved)
+            scores.append(_readiness_score(audit_res))
+            summary = audit_res.get("summary") or {}
+            total_unowned += int(summary.get("unowned_hotspots_count", 0))
+            total_gods += int(summary.get("god_modules_count", 0))
+            repos.append(audit_res)
+        except Exception as exc:
+            repos.append(
+                {
+                    "repo_name": repo_dir.name,
+                    "repo": str(repo_dir),
+                    "status": "error",
+                    "error": str(exc),
+                }
+            )
+
+    audited_count = len(scores)
+    return {
+        "workspace_dir": str(ws_resolved),
+        "days": safe_days,
+        "repos_audited": audited_count,
+        "avg_readiness_score": round(sum(scores) / audited_count, 1) if scores else None,
+        "total_unowned_hotspots": total_unowned,
+        "total_god_modules": total_gods,
+        "repos": repos,
+    }
+
+
 def run_audit(args) -> int:
     """CLI handler for `gitlytics audit`."""
+    import sys
+
     want_json = bool(getattr(args, "as_json", False))
     want_mermaid = bool(getattr(args, "mermaid", False))
     raw_days = getattr(args, "days", 90)
     days = 90 if raw_days is None else int(raw_days)
-    result = run_repo_audit(
-        repo_path=getattr(args, "path", ".") or ".",
-        days=days,
-        include_mermaid=want_mermaid,
-    )
+    workspace_arg = getattr(args, "workspace", None)
+    baseline_arg = getattr(args, "baseline", None)
+
+    try:
+        if workspace_arg:
+            ws_result = run_workspace_audit(workspace_arg, days=days)
+            if want_json:
+                print(json.dumps(ws_result, indent=2))
+            else:
+                avg_label = (
+                    "Insufficient data"
+                    if ws_result["avg_readiness_score"] is None
+                    else str(ws_result["avg_readiness_score"])
+                )
+                print(
+                    f"## Gitlytics Workspace Audit\n\n"
+                    f"- **Repos Audited:** {ws_result['repos_audited']} | "
+                    f"**Avg Readiness:** {avg_label} | "
+                    f"**Unowned Hotspots:** {ws_result['total_unowned_hotspots']} | "
+                    f"**God Modules:** {ws_result['total_god_modules']}\n"
+                )
+            return 0
+
+        result = run_repo_audit(
+            repo_path=getattr(args, "path", ".") or ".",
+            days=days,
+            include_mermaid=want_mermaid,
+        )
+        if baseline_arg:
+            result["baseline_delta"] = compare_audit_baseline(result, baseline_arg)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
     if want_json:
         print(json.dumps(result, indent=2))
     elif want_mermaid:
         print(result.get("mermaid", "flowchart LR"))
     else:
         print(render_audit_markdown(result), end="")
+        if baseline_arg and "baseline_delta" in result:
+            delta = result["baseline_delta"]
+            print(
+                f"\n### Baseline Delta\n"
+                f"- **Readiness Delta:** {delta['readiness_score_delta']:+d}\n"
+                f"- **New Unowned Hotspots:** {len(delta['new_unowned_hotspots'])}\n"
+                f"- **New God Modules:** {len(delta['new_god_modules'])}\n"
+                f"- **New Package Cycles:** {len(delta['new_package_cycles'])}\n"
+                f"- **Regressed:** {delta['regressed']}\n",
+                end="",
+            )
     return 0
 
 
 __all__ = [
+    "compare_audit_baseline",
     "render_audit_markdown",
     "run_audit",
     "run_repo_audit",
+    "run_workspace_audit",
 ]

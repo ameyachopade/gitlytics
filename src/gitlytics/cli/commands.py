@@ -568,6 +568,128 @@ def _cmd_coverage(args) -> None:
         )
 
 
+def _cmd_hook(args) -> None:
+    """Execute `gitlytics hook install|remove|check` subcommands."""
+    import json
+
+    from gitlytics.cli.hooks import install_hooks, remove_hooks, run_hook_check
+
+    sub = getattr(args, "hook_command", None)
+    if sub == "install":
+        try:
+            results = install_hooks(
+                args.agent,
+                scope=args.scope,
+                dry_run=bool(getattr(args, "dry_run", False)),
+                blocking=bool(getattr(args, "blocking", False)),
+            )
+        except (ValueError, OSError) as exc:
+            _err(f"Hook install error: {exc}")
+            sys.exit(2)
+        if getattr(args, "as_json", False):
+            print(json.dumps(results, indent=2))
+        else:
+            for item in results:
+                print(f"[{item['status']}] {item['agent']}: {item['detail']}")
+        return
+
+    if sub == "remove":
+        try:
+            results = remove_hooks(
+                args.agent,
+                scope=args.scope,
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+        except (ValueError, OSError) as exc:
+            _err(f"Hook remove error: {exc}")
+            sys.exit(2)
+        if getattr(args, "as_json", False):
+            print(json.dumps(results, indent=2))
+        else:
+            for item in results:
+                print(f"[{item['status']}] {item['agent']}: {item['detail']}")
+        return
+
+    if sub == "check":
+        stdin_text: str | None = None
+        if sys.stdin is not None and not sys.stdin.isatty():
+            max_bytes = (256 * 1024) + 1
+            try:
+                buf = getattr(sys.stdin, "buffer", None)
+                if buf is not None:
+                    raw_bytes = buf.read(max_bytes)
+                    if raw_bytes:
+                        stdin_text = raw_bytes.decode("utf-8", errors="replace")
+                else:
+                    raw_chunk = sys.stdin.read(max_bytes)
+                    if raw_chunk:
+                        stdin_text = raw_chunk
+            except (OSError, ValueError):
+                stdin_text = None
+        exit_code, payload = run_hook_check(
+            path=getattr(args, "path", ".") or ".",
+            files=getattr(args, "files", None),
+            stdin_text=stdin_text,
+            blocking=bool(getattr(args, "blocking", False)),
+            budget_ms=float(getattr(args, "budget_ms", 250.0)),
+        )
+        print(json.dumps(payload))
+        if exit_code:
+            sys.exit(exit_code)
+        return
+
+    _err(f"Error: Unknown hook subcommand {sub!r}.")
+    sys.exit(2)
+
+
+def _cmd_test_impact(args) -> None:
+    """Execute `gitlytics test-impact` using pure Git signals."""
+    import json
+
+    from gitlytics.intelligence.test_impact import compute_test_impact
+
+    try:
+        result = compute_test_impact(
+            getattr(args, "path", ".") or ".",
+            files=getattr(args, "files", None),
+            staged=bool(getattr(args, "staged", False)),
+            days=int(getattr(args, "days", 90)),
+            max_tests=int(getattr(args, "max_tests", 50)),
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        _err(f"Test impact error: {exc}")
+        sys.exit(2)
+
+    if getattr(args, "as_json", False):
+        print(json.dumps(result, indent=2))
+        return
+
+    impacted = result.get("impacted_tests") or ()
+    guard = result.get("test_deletion_guard") or {}
+    print(f"Test Impact Report - {result.get('repo_name', 'repository')}")
+    print(f"Target files: {len(result.get('target_files') or ())} | Impacted tests: {len(impacted)}")
+    for item in impacted:
+        reasons = ", ".join(item.get("reasons") or ())
+        print(f"- [{item.get('confidence', 'medium')}] {item.get('path')} ({reasons})")
+    deleted_tests = list(guard.get("deleted_tests") or ())
+    shrunk_tests = list(guard.get("shrunk_tests") or ())
+    if deleted_tests or shrunk_tests:
+        warn_msg = str(guard.get("warning") or "Test deletion guard triggered.").strip()
+        print(f"Warning: {warn_msg}")
+        for path_item in deleted_tests:
+            print(f"  deleted: {path_item}")
+        for path_item in shrunk_tests:
+            if isinstance(path_item, dict):
+                print(f"  shrunk: {path_item.get('path', path_item)}")
+            else:
+                print(f"  shrunk: {path_item}")
+    suggested = result.get("suggested_commands") or ()
+    if suggested:
+        print("Suggested commands:")
+        for cmd in suggested:
+            print(f"  {cmd}")
+
+
 def main(argv=None) -> None:
     """Parse CLI arguments and dispatch to the matching subcommand."""
     parser = build_parser()
@@ -629,6 +751,10 @@ def main(argv=None) -> None:
             sys.exit(status)
     elif args.command == "release-check":
         _cmd_release_check(args)
+    elif args.command == "hook":
+        _cmd_hook(args)
+    elif args.command == "test-impact":
+        _cmd_test_impact(args)
     elif args.command == "coverage":
         _cmd_coverage(args)
     elif args.command in ("setup", "install-mcp"):
@@ -651,7 +777,7 @@ def main(argv=None) -> None:
             _err(f"Error: {exc}")
             sys.exit(2)
 
-    if args.command not in ("mcp", "setup", "install-mcp"):
+    if args.command not in ("mcp", "setup", "install-mcp", "hook"):
         from .agent_setup import maybe_print_hint
 
         maybe_print_hint(

@@ -330,6 +330,7 @@ def test_dora_elite_band_with_production_filtering_and_mttr():
         "lead_time": "Elite",
         "change_failure_rate": "Elite",
         "mttr": "Elite",
+        "deployment_rework_rate": "Elite",
     }
     assert result["band"] == "Elite"
 
@@ -411,6 +412,7 @@ def test_dora_high_medium_low_bands_and_revert_cfr():
         "lead_time": "Low",
         "change_failure_rate": "Low",
         "mttr": "Low",
+        "deployment_rework_rate": "Elite",
     }
     assert low_res["band"] == "Low"
 

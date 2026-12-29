@@ -160,9 +160,17 @@ def test_hook_and_action_are_zero_secret():
     assert "secrets." not in json.dumps(action)
     upload, = [step for step in action["runs"]["steps"] if "upload-sarif@" in step.get("uses", "")]
     assert "upload-sarif" in upload["if"] and "always()" in upload["if"]
-    hook, = yaml.safe_load((ROOT / ".pre-commit-hooks.yaml").read_text())
-    assert hook["id"] == "gitlytics-risk-gate" and not hook["pass_filenames"]
+    hooks = yaml.safe_load((ROOT / ".pre-commit-hooks.yaml").read_text())
+    assert isinstance(hooks, list) and len(hooks) >= 1
+    assert "secrets." not in json.dumps(hooks)
+    by_id = {entry["id"]: entry for entry in hooks}
+    assert "gitlytics-risk-gate" in by_id
+    hook = by_id["gitlytics-risk-gate"]
+    assert not hook["pass_filenames"]
     assert hook["entry"] == "gitlytics gate --staged --mode advisory"
+    for entry in hooks:
+        assert not entry.get("pass_filenames", False)
+        assert entry.get("language") == "python"
 
 
 def test_action_on_fork_preserves_summary_and_exit_code_without_workspace_imports(repo, tmp_path):
