@@ -468,18 +468,31 @@ def _render_release_notes_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
+_REQUIRED_EVIDENCE_SOURCES: tuple[str, ...] = (
+    "head_ci",
+    "critical_cves",
+    "breaking_symbols",
+    "unreviewed_hotspots",
+)
+
+
 def evaluate_release_readiness(
     *,
     head_ci_status: str,
-    open_critical_cves: int = 0,
-    unreviewed_hotspot_prs: int = 0,
+    open_critical_cves: Optional[int] = 0,
+    unreviewed_hotspot_prs: Optional[int] = 0,
     breaking_symbols: Sequence[Mapping[str, Any]] = (),
     immutable_releases_enabled: Optional[bool] = None,
     slsa_attestation_present: Optional[bool] = None,
     flaky_ci_pct: Optional[float] = None,
     commits_since_tag: Sequence[Mapping[str, Any]] = (),
+    breaking_symbols_checked: bool = True,
+    requested_window: Optional[str] = None,
+    actual_window: Optional[str] = None,
+    extra_missing_sources: Sequence[str] = (),
+    source: str = "release_readiness",
 ) -> dict[str, Any]:
-    """Compute a deterministic 0-100 release readiness score, verdict, and notes."""
+    """Compute a deterministic 0-100 release readiness score, verdict, and evidence."""
     ci_raw = (head_ci_status or "unknown").strip().lower()
     if ci_raw in ("passing", "pass", "success", "green"):
         ci_norm = "passing"
@@ -490,8 +503,8 @@ def evaluate_release_readiness(
     else:
         ci_norm = "unknown"
 
-    cves = max(0, int(open_critical_cves or 0))
-    unreviewed = max(0, int(unreviewed_hotspot_prs or 0))
+    cves = max(0, int(open_critical_cves)) if open_critical_cves is not None else None
+    unreviewed = max(0, int(unreviewed_hotspot_prs)) if unreviewed_hotspot_prs is not None else None
     breaking_list = [dict(item) for item in (breaking_symbols or ()) if isinstance(item, Mapping)]
     commits_list = [dict(item) for item in (commits_since_tag or ()) if isinstance(item, Mapping)]
 
@@ -499,6 +512,15 @@ def evaluate_release_readiness(
     checks: list[dict[str, Any]] = []
     hold_reasons: list[str] = []
     caution_reasons: list[str] = []
+    missing_sources: list[str] = []
+
+    def _record_missing(name: str) -> None:
+        clean = str(name or "").strip()
+        if clean and clean not in missing_sources:
+            missing_sources.append(clean)
+
+    for extra in extra_missing_sources or ():
+        _record_missing(extra)
 
     # 1. HEAD CI check
     if ci_norm == "passing":
@@ -537,6 +559,7 @@ def evaluate_release_readiness(
         )
     else:
         score -= 10
+        _record_missing("head_ci")
         checks.append(
             {
                 "id": "head_ci",
@@ -548,7 +571,19 @@ def evaluate_release_readiness(
         )
 
     # 2. Critical CVEs
-    if cves > 0:
+    if cves is None:
+        score -= 10
+        _record_missing("critical_cves")
+        checks.append(
+            {
+                "id": "critical_cves",
+                "label": "Critical Security Advisories",
+                "status": "unknown",
+                "blocking": False,
+                "detail": "Critical security advisories were not checked.",
+            }
+        )
+    elif cves > 0:
         score -= min(40, cves * 25)
         hold_reasons.append(f"{cves} open critical CVE(s)")
         checks.append(
@@ -572,7 +607,19 @@ def evaluate_release_readiness(
         )
 
     # 3. Exported symbol breaking changes
-    if breaking_list:
+    if not breaking_symbols_checked:
+        score -= 5
+        _record_missing("breaking_symbols")
+        checks.append(
+            {
+                "id": "breaking_symbols",
+                "label": "Public API Compatibility",
+                "status": "unknown",
+                "blocking": False,
+                "detail": "Public API compatibility was not evaluated (missing baseline tag or symbol diff).",
+            }
+        )
+    elif breaking_list:
         score -= min(25, len(breaking_list) * 10)
         caution_reasons.append(f"{len(breaking_list)} exported symbol breaking change(s)")
         checks.append(
@@ -599,7 +646,19 @@ def evaluate_release_readiness(
         )
 
     # 4. Unreviewed hotspot PRs
-    if unreviewed > 0:
+    if unreviewed is None:
+        score -= 5
+        _record_missing("unreviewed_hotspots")
+        checks.append(
+            {
+                "id": "unreviewed_hotspots",
+                "label": "Hotspot Review Coverage",
+                "status": "unknown",
+                "blocking": False,
+                "detail": "Hotspot PR review coverage was not observed.",
+            }
+        )
+    elif unreviewed > 0:
         score -= min(20, unreviewed * 8)
         caution_reasons.append(f"{unreviewed} unreviewed hotspot PR(s)")
         checks.append(
@@ -671,6 +730,7 @@ def evaluate_release_readiness(
             }
         )
     else:
+        _record_missing("immutable_releases")
         checks.append(
             {
                 "id": "immutable_releases",
@@ -704,6 +764,7 @@ def evaluate_release_readiness(
             }
         )
     else:
+        _record_missing("slsa_attestation")
         checks.append(
             {
                 "id": "slsa_attestation",
@@ -714,6 +775,33 @@ def evaluate_release_readiness(
             }
         )
 
+    required_missing = [item for item in _REQUIRED_EVIDENCE_SOURCES if item in missing_sources]
+    window_mismatch = False
+    if requested_window is not None and actual_window is not None and requested_window != actual_window:
+        # An implicit "latest_tag..HEAD" request matches any accurately resolved "<tag>..HEAD" window.
+        latest_tag_resolved = (
+            requested_window == "latest_tag..HEAD"
+            and actual_window.endswith("..HEAD")
+            and actual_window != "history..HEAD"
+        )
+        window_mismatch = not latest_tag_resolved
+
+    # Missing required evidence or a mismatched evaluation window must never
+    # allow an unverified check to surface a green "ready" release verdict,
+    # while non-blocking unknowns alone should stay "caution" rather than "hold".
+    if required_missing:
+        caution_reasons.append(f"missing required evidence ({', '.join(required_missing)})")
+        score = min(score, 79)
+        if not hold_reasons:
+            score = max(score, 50)
+    if window_mismatch:
+        caution_reasons.append(
+            f"evaluated window ({actual_window}) does not match requested window ({requested_window})"
+        )
+        score = min(score, 79)
+        if not hold_reasons:
+            score = max(score, 50)
+
     score = max(0, min(100, int(score)))
 
     if hold_reasons or score < 50:
@@ -722,6 +810,34 @@ def evaluate_release_readiness(
         verdict = "caution"
     else:
         verdict = "ready"
+
+    if window_mismatch:
+        evidence_state = "stale"
+    elif len(required_missing) == len(_REQUIRED_EVIDENCE_SOURCES):
+        evidence_state = "unavailable"
+    elif missing_sources:
+        evidence_state = "partial"
+    else:
+        evidence_state = "verified"
+
+    verified_ready = (
+        verdict == "ready"
+        and not required_missing
+        and not window_mismatch
+        and evidence_state == "verified"
+    )
+
+    evidence = {
+        "state": evidence_state,
+        "source": source,
+        "verified_ready": verified_ready,
+        "required_complete": len(required_missing) == 0,
+        "missing_sources": list(missing_sources),
+        "required_missing": list(required_missing),
+        "requested_window": requested_window,
+        "actual_window": actual_window,
+        "window_mismatch": window_mismatch,
+    }
 
     notes = _render_release_notes_markdown(
         score=score,
@@ -748,6 +864,10 @@ def evaluate_release_readiness(
         "breaking_symbol_count": len(breaking_list),
         "commit_count": len(commits_list),
         "release_notes_markdown": notes,
+        "missing_sources": list(missing_sources),
+        "requested_window": requested_window,
+        "actual_window": actual_window,
+        "evidence": evidence,
     }
 
 
@@ -899,10 +1019,30 @@ def run_local_release_check(
     except Exception:
         touched_hotspots = []
 
+    extra_missing: list[str] = []
+    if not base_sha:
+        extra_missing.append("baseline_tag")
+
+    requested_window = (
+        f"{clean_tag}..HEAD"
+        if since_tag
+        else ("latest_tag..HEAD" if resolved_tag else "history..HEAD")
+    )
+    actual_window = f"{resolved_tag}..HEAD" if resolved_tag else "history..HEAD"
+
+    # Offline pure-Git execution cannot observe live CI, CVE feeds, or PR reviews;
+    # pass None for unmeasured checks so missing evidence can never look verified-ready.
     result = evaluate_release_readiness(
         head_ci_status="unknown",
+        open_critical_cves=None,
+        unreviewed_hotspot_prs=None,
         breaking_symbols=breaking_symbols,
+        breaking_symbols_checked=bool(base_sha),
         commits_since_tag=commits_since_tag,
+        requested_window=requested_window,
+        actual_window=actual_window,
+        extra_missing_sources=extra_missing,
+        source="local_git",
     )
     result["since_tag"] = resolved_tag
     result["base_sha"] = base_sha
