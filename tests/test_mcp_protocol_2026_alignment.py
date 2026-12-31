@@ -330,3 +330,95 @@ def test_remediation_gitdir_escape_progress_all_tools_lockdown_and_token_bounds(
     )
     assert scrubbed["suggested_commands"] == [LOCKDOWN_REDACTED_MARKER]
     assert scrubbed["test_deletion_guard"]["warning"] == LOCKDOWN_REDACTED_MARKER
+
+
+def test_format_result_profiles_retain_mandatory_blockers_and_raise_when_budget_too_small():
+    from gitlytics.mcp.schemas import LocalMcpToolError, format_result
+
+    payload = {
+        "decision": "block",
+        "blockers": ["Forbidden import cycle detected in src/core.py"],
+        "risk_level": "high",
+        "omissions": ["binary_file.bin"],
+        "sources": ["src/core.py"],
+        "coverage": {"window_days": 90, "truncated": False},
+        "next_cursor": "cur-123",
+        "revision": "abc1234",
+        "supporting_rows": [{"file": f"src/f{i}.py", "churn": i} for i in range(50)],
+        "meta": {"source": "local_git", "truncated": False},
+    }
+
+    minimal = format_result(payload, profile="minimal")
+    assert minimal["blockers"] == payload["blockers"]
+    assert minimal["decision"] == "block"
+    assert "supporting_rows" not in minimal
+
+    custom = format_result(payload, profile="custom", fields=("decision", "revision"))
+    assert custom["decision"] == "block"
+    assert custom["revision"] == "abc1234"
+    assert custom["blockers"] == payload["blockers"]
+
+    budgeted = format_result(payload, profile="detailed", budget=320)
+    assert budgeted["blockers"] == payload["blockers"]
+    assert budgeted["meta"]["truncated"] is True
+    assert "omissions" in budgeted
+    assert any(
+        str(item).startswith(("budget_trimmed:", "budget_trimmed_count:"))
+        for item in budgeted["omissions"]
+    )
+    assert len(json.dumps(budgeted, separators=(",", ":"), default=str)) <= 320
+
+    # With room for explicit omission keys, exact budget_trimmed:<key> entries are preserved.
+    budgeted_explicit = format_result(payload, profile="detailed", budget=400)
+    assert "budget_trimmed:supporting_rows" in budgeted_explicit["omissions"]
+    assert len(json.dumps(budgeted_explicit, separators=(",", ":"), default=str)) <= 400
+
+    with pytest.raises(LocalMcpToolError) as exc_info:
+        format_result(payload, profile="minimal", budget=10)
+    assert exc_info.value.code == "response_budget_exceeded"
+
+
+def test_local_repo_analyze_token_budget_and_format_result_routing(tmp_path: Path):
+    import subprocess
+    from gitlytics.mcp.intelligence_tools import local_repo_analyze
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Dev"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "dev@example.com"], check=True)
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    # Default analyze (repo mode) routes through format_result (minimal drops hotspots).
+    minimal_repo = local_repo_analyze(
+        path=str(repo),
+        action="analyze",
+        response_format="minimal",
+        allowed_root=tmp_path,
+    )
+    assert minimal_repo["meta"]["response_format"] == "minimal"
+    assert "hotspots" not in minimal_repo
+
+    # Risk mode also routes through format_result.
+    minimal_risk = local_repo_analyze(
+        path=str(repo),
+        action="analyze",
+        files=["app.py"],
+        response_format="minimal",
+        allowed_root=tmp_path,
+    )
+    assert minimal_risk["meta"]["response_format"] == "minimal"
+    assert "risk_level" in minimal_risk
+    assert "file_profiles" not in minimal_risk
+
+    # Token budget=200 (=800 chars) succeeds across all actions without false overflow.
+    for action in ("analyze", "context", "ownership", "compare", "workspace_summary"):
+        res = local_repo_analyze(
+            path=str(repo),
+            action=action,
+            budget=200,
+            allowed_root=tmp_path,
+        )
+        assert len(json.dumps(res, separators=(",", ":"), default=str)) <= 800, action

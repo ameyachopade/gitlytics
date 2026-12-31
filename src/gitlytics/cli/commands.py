@@ -177,6 +177,23 @@ _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 
 def _cmd_dashboard(args, token: str | None) -> None:
     """Execute the `gitlytics dashboard` subcommand."""
+    if getattr(args, "terminal", False):
+        from pathlib import Path
+
+        from gitlytics.cli.terminal import run_terminal_dashboard
+
+        root = Path(getattr(args, "path", ".") or ".")
+        data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else None
+        code = run_terminal_dashboard(
+            root,
+            data_dir=data_dir,
+            interactive=bool(getattr(args, "interactive", False)),
+            no_color=bool(getattr(args, "no_color", False)),
+        )
+        if code:
+            sys.exit(code)
+        return
+
     host = args.host
     is_loopback = host in _LOOPBACK_HOSTS
     if not is_loopback and not args.public_bind:
@@ -380,7 +397,14 @@ def _cmd_doctor(args, token: str | None) -> None:
 
     from gitlytics.core.diagnostics import run_doctor
 
-    result = run_doctor(token=token, data_dir=args.data_dir)
+    result = run_doctor(
+        token=token,
+        data_dir=args.data_dir,
+        agents=bool(getattr(args, "agents", False)),
+        mcp=bool(getattr(args, "mcp", False)),
+        hooks=bool(getattr(args, "hooks", False)),
+        offline=bool(getattr(args, "offline", False)),
+    )
     if getattr(args, "as_json", False):
         print(json.dumps(result, indent=2))
     else:
@@ -837,7 +861,67 @@ def main(argv=None) -> None:
         from .agent_setup import run_setup
 
         sys.exit(run_setup(args))
+    elif args.command == "init":
+        from .onboarding import handle_init_command
+
+        code = handle_init_command(args)
+        if code:
+            sys.exit(code)
+    elif args.command in (
+        "context",
+        "explain-risk",
+        "changes",
+        "hotspots",
+        "ownership",
+        "coupling",
+        "compare",
+        "summary",
+    ):
+        from . import local_views
+
+        handler_map = {
+            "context": local_views.handle_context_command,
+            "explain-risk": local_views.handle_explain_risk_command,
+            "changes": local_views.handle_changes_command,
+            "hotspots": local_views.handle_hotspots_command,
+            "ownership": local_views.handle_ownership_command,
+            "coupling": local_views.handle_coupling_command,
+            "compare": local_views.handle_compare_command,
+            "summary": local_views.handle_summary_command,
+        }
+        try:
+            code = handler_map[args.command](args)
+        except (ValueError, RuntimeError, OSError) as exc:
+            _err(f"Error: {exc}")
+            sys.exit(2)
+        if code:
+            sys.exit(code)
+    elif args.command == "workspace":
+        from .workspace import handle_workspace_command
+
+        try:
+            code = handle_workspace_command(args)
+        except (ValueError, RuntimeError, OSError) as exc:
+            _err(f"Workspace error: {exc}")
+            sys.exit(2)
+        if code:
+            sys.exit(code)
+    elif args.command == "vault":
+        from .vault import handle_vault_command
+
+        code = handle_vault_command(args)
+        if code:
+            sys.exit(code)
     elif args.command == "mcp":
+        mcp_action = getattr(args, "mcp_action", None)
+        if mcp_action:
+            from gitlytics.mcp.diagnostics import handle_mcp_diagnostic_command
+
+            code = handle_mcp_diagnostic_command(mcp_action, args)
+            if code:
+                sys.exit(code)
+            return
+
         from gitlytics.mcp.server import run_stdio_server
 
         try:
@@ -853,7 +937,7 @@ def main(argv=None) -> None:
             _err(f"Error: {exc}")
             sys.exit(2)
 
-    if args.command not in ("mcp", "setup", "install-mcp", "hook"):
+    if args.command not in ("mcp", "setup", "install-mcp", "init", "hook"):
         from .agent_setup import maybe_print_hint
 
         maybe_print_hint(

@@ -141,6 +141,30 @@ def _backup_once(path: Path) -> None:
         shutil.copy2(path, bak_path)
 
 
+def _has_jsonc_comments(raw: str) -> bool:
+    """Detect line or block comments outside JSON string literals without stripping them."""
+    in_string = False
+    escaped = False
+    idx = 0
+    length = len(raw)
+    while idx < length:
+        ch = raw[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "/" and idx + 1 < length and raw[idx + 1] in ("/", "*"):
+                return True
+        idx += 1
+    return False
+
+
 def _read_json_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.exists():
         return {}, None
@@ -150,6 +174,8 @@ def _read_json_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
         return None, f"Could not read {path}: {exc}"
     if not raw.strip():
         return {}, None
+    if _has_jsonc_comments(raw):
+        return None, f"Existing file {path} contains JSONC comments; leaving untouched."
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -365,7 +391,7 @@ class _ClaudeAdapter:
     def _json_value(entry: ServerEntry) -> dict[str, Any]:
         if entry.url is not None:
             return {"type": "http", "url": entry.url}
-        cmd = entry.command or []
+        cmd = _require_command(entry)
         return {"command": cmd[0], "args": cmd[1:]}
 
     @staticmethod
@@ -455,7 +481,7 @@ class _CodexAdapter:
         if scope == "project":
             if entry.url is not None:
                 return f'[mcp_servers.{entry.key}]\nurl = "{entry.url}"'
-            cmd = entry.command or []
+            cmd = _require_command(entry)
             args_toml = ", ".join(json.dumps(part) for part in cmd[1:])
             return f'[mcp_servers.{entry.key}]\ncommand = {json.dumps(cmd[0])}\nargs = [{args_toml}]'
         return _format_cmd_display(self._add_args(entry))
@@ -518,17 +544,24 @@ class _CodexAdapter:
         return ApplyResult(status="manual", detail=f"Run manually:\n{_format_cmd_display(cmd)}")
 
 
+def _require_command(entry: ServerEntry) -> list[str]:
+    cmd = entry.command or []
+    if not cmd:
+        raise ValueError(f"MCP server entry {entry.key!r} requires a non-empty command.")
+    return cmd
+
+
 def _antigravity_value(entry: ServerEntry) -> dict[str, Any]:
     if entry.url is not None:
         return {"serverUrl": entry.url}
-    cmd = entry.command or []
+    cmd = _require_command(entry)
     return {"command": cmd[0], "args": cmd[1:]}
 
 
 def _cursor_value(entry: ServerEntry) -> dict[str, Any]:
     if entry.url is not None:
         return {"url": entry.url}
-    cmd = entry.command or []
+    cmd = _require_command(entry)
     return {"type": "stdio", "command": cmd[0], "args": cmd[1:]}
 
 
@@ -536,6 +569,104 @@ def _opencode_value(entry: ServerEntry) -> dict[str, Any]:
     if entry.url is not None:
         return {"type": "remote", "url": entry.url}
     return {"type": "local", "command": list(entry.command or [])}
+
+
+def _vscode_value(entry: ServerEntry) -> dict[str, Any]:
+    if entry.url is not None:
+        return {"type": "http", "url": entry.url}
+    cmd = _require_command(entry)
+    return {"type": "stdio", "command": cmd[0], "args": cmd[1:]}
+
+
+def _standard_mcp_value(entry: ServerEntry) -> dict[str, Any]:
+    if entry.url is not None:
+        return {"url": entry.url}
+    cmd = _require_command(entry)
+    return {"command": cmd[0], "args": cmd[1:]}
+
+
+class _ManualHostAdapter:
+    """Adapter for hosts whose config path is platform- or extension-managed."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        servers_path: tuple[str, ...],
+        entry_builder: Callable[[ServerEntry], dict[str, Any]],
+        hint: str,
+        project_rel: tuple[str, ...] | None = None,
+    ) -> None:
+        self.name = name
+        self._servers_path = servers_path
+        self._entry_builder = entry_builder
+        self._hint = hint
+        self._project_rel = project_rel
+
+    def detect(self, *, home: Path | None = None, which: Callable[[str], str | None] = shutil.which) -> bool:
+        del home, which
+        return False
+
+    def config_path(self, scope: str, *, home: Path | None = None, cwd: Path | None = None) -> Path | None:
+        del home
+        if scope == "project" and self._project_rel is not None:
+            return (cwd if cwd is not None else Path.cwd()).joinpath(*self._project_rel)
+        return None
+
+    def render_snippet(self, entry: ServerEntry, scope: str) -> str:
+        del scope
+        payload: dict[str, Any] = {}
+        cur = payload
+        for key in self._servers_path:
+            nxt: dict[str, Any] = {}
+            cur[key] = nxt
+            cur = nxt
+        cur[entry.key] = self._entry_builder(entry)
+        return json.dumps(payload, indent=2)
+
+    def apply(
+        self,
+        entry: ServerEntry,
+        scope: str,
+        *,
+        dry_run: bool,
+        home: Path | None = None,
+        cwd: Path | None = None,
+        which: Callable[[str], str | None] = shutil.which,
+        runner: Callable[..., Any] = subprocess.run,
+    ) -> ApplyResult:
+        del which, runner
+        if scope == "project" and self._project_rel is not None:
+            path = self.config_path(scope, home=home, cwd=cwd)
+            assert path is not None
+            return merge_json_server(path, self._servers_path, entry.key, self._entry_builder(entry), dry_run=dry_run)
+        return ApplyResult(
+            status="manual",
+            detail=f"{self._hint}\nAdd manually:\n{self.render_snippet(entry, scope)}",
+            path=None,
+        )
+
+    def remove(
+        self,
+        entry: ServerEntry,
+        scope: str,
+        *,
+        dry_run: bool,
+        home: Path | None = None,
+        cwd: Path | None = None,
+        which: Callable[[str], str | None] = shutil.which,
+        runner: Callable[..., Any] = subprocess.run,
+    ) -> ApplyResult:
+        del which, runner
+        if scope == "project" and self._project_rel is not None:
+            path = self.config_path(scope, home=home, cwd=cwd)
+            assert path is not None
+            return remove_json_server(path, self._servers_path, entry.key, self._entry_builder(entry), dry_run=dry_run)
+        return ApplyResult(
+            status="manual",
+            detail=f"Remove {entry.key!r} manually from {self.name} MCP settings ({self._hint}).",
+            path=None,
+        )
 
 
 ADAPTERS: dict[str, AgentAdapter] = {
@@ -569,4 +700,158 @@ ADAPTERS: dict[str, AgentAdapter] = {
         entry_builder=_opencode_value,
         check_jsonc_sibling=True,
     ),
+    "vscode": _ManualHostAdapter(
+        "vscode",
+        servers_path=("servers",),
+        entry_builder=_vscode_value,
+        hint="VS Code user MCP settings are managed in the VS Code user profile; project scope writes .vscode/mcp.json.",
+        project_rel=(".vscode", "mcp.json"),
+    ),
+    "copilot": _ManualHostAdapter(
+        "copilot",
+        servers_path=("servers",),
+        entry_builder=_vscode_value,
+        hint="GitHub Copilot uses .vscode/mcp.json for project scope or VS Code user MCP settings.",
+        project_rel=(".vscode", "mcp.json"),
+    ),
+    "windsurf": _JsonAgentAdapter(
+        "windsurf",
+        detect_dir=".codeium/windsurf",
+        detect_bins=("windsurf",),
+        global_rel=(".codeium", "windsurf", "mcp_config.json"),
+        project_rel=(".windsurf", "mcp_config.json"),
+        servers_path=("mcpServers",),
+        entry_builder=_antigravity_value,
+    ),
+    "gemini-cli": _JsonAgentAdapter(
+        "gemini-cli",
+        detect_dir=".gemini",
+        detect_bins=("gemini",),
+        global_rel=(".gemini", "settings.json"),
+        project_rel=(".gemini", "settings.json"),
+        servers_path=("mcpServers",),
+        entry_builder=_standard_mcp_value,
+    ),
+    "cline": _ManualHostAdapter(
+        "cline",
+        servers_path=("mcpServers",),
+        entry_builder=_standard_mcp_value,
+        hint="Cline stores cline_mcp_settings.json inside VS Code globalStorage; paste the snippet via Cline MCP Settings.",
+        project_rel=None,
+    ),
+    "roo-code": _ManualHostAdapter(
+        "roo-code",
+        servers_path=("mcpServers",),
+        entry_builder=_standard_mcp_value,
+        hint="Roo Code uses .roo/mcp.json for project scope or VS Code globalStorage for user scope.",
+        project_rel=(".roo", "mcp.json"),
+    ),
 }
+
+
+HOST_CAPABILITIES: dict[str, dict[str, Any]] = {
+    "opencode": {
+        "agent": "opencode",
+        "capability_status": "supported",
+        "scopes": ("project", "user"),
+        "config_format": "json",
+        "servers_key": "mcp.servers",
+        "hooks": {"pre_edit": False, "post_edit": False, "plugin_template": True},
+    },
+    "claude": {
+        "agent": "claude",
+        "capability_status": "supported",
+        "scopes": ("project", "user"),
+        "config_format": "json_or_cli",
+        "servers_key": "mcpServers",
+        "hooks": {"pre_edit": True, "post_edit": False, "event": "PreToolUse"},
+    },
+    "codex": {
+        "agent": "codex",
+        "capability_status": "supported",
+        "scopes": ("project", "user"),
+        "config_format": "toml_or_cli",
+        "servers_key": "mcp_servers",
+        "hooks": {"pre_edit": True, "post_edit": False, "event": "PreToolUse"},
+    },
+    "cursor": {
+        "agent": "cursor",
+        "capability_status": "supported",
+        "scopes": ("project", "user"),
+        "config_format": "json",
+        "servers_key": "mcpServers",
+        "hooks": {"pre_edit": False, "post_edit": True, "event": "afterFileEdit"},
+    },
+    "antigravity": {
+        "agent": "antigravity",
+        "capability_status": "supported",
+        "scopes": ("project", "user"),
+        "config_format": "json",
+        "servers_key": "mcpServers",
+        "hooks": {"pre_edit": False, "post_edit": False},
+    },
+    "copilot": {
+        "agent": "copilot",
+        "capability_status": "supported",
+        "scopes": ("project",),
+        "config_format": "json",
+        "servers_key": "servers",
+        "hooks": {"pre_edit": False, "post_edit": False},
+    },
+    "vscode": {
+        "agent": "vscode",
+        "capability_status": "supported",
+        "scopes": ("project",),
+        "config_format": "json",
+        "servers_key": "servers",
+        "hooks": {"pre_edit": False, "post_edit": False},
+    },
+    "windsurf": {
+        "agent": "windsurf",
+        "capability_status": "supported",
+        "scopes": ("project", "user"),
+        "config_format": "json",
+        "servers_key": "mcpServers",
+        "hooks": {"pre_edit": False, "post_edit": False},
+    },
+    "gemini-cli": {
+        "agent": "gemini-cli",
+        "capability_status": "supported",
+        "scopes": ("project", "user"),
+        "config_format": "json",
+        "servers_key": "mcpServers",
+        "hooks": {"pre_edit": False, "post_edit": False},
+    },
+    "cline": {
+        "agent": "cline",
+        "capability_status": "manual",
+        "scopes": (),
+        "config_format": "json",
+        "servers_key": "mcpServers",
+        "hooks": {"pre_edit": False, "post_edit": False},
+    },
+    "roo-code": {
+        "agent": "roo-code",
+        "capability_status": "supported",
+        "scopes": ("project",),
+        "config_format": "json",
+        "servers_key": "mcpServers",
+        "hooks": {"pre_edit": False, "post_edit": False},
+    },
+}
+
+
+def get_host_capability(agent: str) -> dict[str, Any]:
+    """Return verified capability metadata for a coding-agent host."""
+    clean = str(agent or "").strip().lower()
+    cap = HOST_CAPABILITIES.get(clean)
+    if cap is not None:
+        return dict(cap)
+    return {
+        "agent": clean,
+        "capability_status": "unsupported",
+        "scopes": (),
+        "config_format": "unknown",
+        "servers_key": "",
+        "hooks": {"pre_edit": False, "post_edit": False},
+    }

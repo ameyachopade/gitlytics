@@ -165,6 +165,43 @@ def test_public_source_respects_open_core_boundary() -> None:
     )
 
 
+PRIVATE_REPO_NAMES = (
+    "gitlytics-backend",
+    "gitlytics-frontend",
+    "gitlytics-portfolio",
+    "gitlytics-metadata-pages",
+    "gitlytics-widgets",
+    "gitlytics-docs",
+    "gitlytics-test-sandbox",
+)
+
+
+def test_public_source_and_integrations_contain_no_private_repo_names() -> None:
+    candidate_files = sorted(
+        list(SRC_ROOT.rglob("*.py")) + list(SRC_ROOT.rglob("*.ts"))
+    )
+    assert candidate_files
+    leaked: list[str] = []
+    for path in candidate_files:
+        text = path.read_text(encoding="utf-8", errors="replace").lower()
+        rel = path.relative_to(ROOT).as_posix()
+        for priv in PRIVATE_REPO_NAMES:
+            if priv in text:
+                leaked.append(f"{rel}: {priv}")
+    assert leaked == [], f"Private repository name leaked into public package: {leaked}"
+
+
+def test_forbidden_chunks_empty_in_static_assets() -> None:
+    assert STATIC_ASSETS.is_dir()
+    asset_names = sorted(p.name for p in STATIC_ASSETS.iterdir() if p.is_file())
+    forbidden_chunks = [
+        name
+        for name in asset_names
+        if any(name.lower().startswith(p.lower()) for p in FORBIDDEN_CLOUD_CHUNK_PREFIXES)
+    ]
+    assert forbidden_chunks == []
+
+
 def test_cross_os_ci_workflow_is_hardened_and_complete() -> None:
     assert CI_WORKFLOW.is_file(), "expected .github/workflows/ci.yml"
     text = CI_WORKFLOW.read_text(encoding="utf-8")

@@ -336,3 +336,333 @@ def test_hint_silenced_by_env_ci_non_tty_json_and_mcp(
     assert maybe_print_hint(command, err=err, env=env, home=home, is_tty=is_tty, json_output=json_output) is False
     assert err.getvalue() == ""
     assert not (home / ".gitlytics" / "hint-shown").exists()
+
+
+# ---------------------------------------------------------------------------
+# Reversible onboarding: plan_setup / apply_setup / JSONC / scope isolation
+# ---------------------------------------------------------------------------
+
+
+def test_plan_and_apply_setup_reversible_idempotent_and_stale_digest_refused(tmp_path: Path):
+    from gitlytics.cli.onboarding import apply_setup, compute_plan_digest, plan_setup
+
+    root = tmp_path / "my project"
+    home = tmp_path / "fake home"
+    root.mkdir()
+    home.mkdir()
+
+    # Seed an existing sibling MCP server in project-scoped Cursor config.
+    cursor_cfg = root / ".cursor" / "mcp.json"
+    cursor_cfg.parent.mkdir(parents=True)
+    cursor_cfg.write_text(
+        json.dumps({"mcpServers": {"sibling": {"url": "https://sibling.example/mcp"}}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    plan = plan_setup(root=root, agent="cursor", scope="project", mode="local", data_dir=str(root / "my data"), home=home)
+    assert len(plan) == 1
+    step = plan[0]
+    assert step["agent"] == "cursor"
+    assert step["scope"] == "project"
+    assert step["action"] == "add"
+    assert step["capability_status"] == "supported"
+    assert "gitlytics-local" in step["diff_preview"]
+    # Project scope must never read or create anything under home.
+    assert list(home.iterdir()) == []
+
+    digest = compute_plan_digest(plan)
+
+    # Stale/wrong digest is refused without touching disk.
+    with pytest.raises(ValueError, match="digest"):
+        apply_setup(plan, expected_digest="0" * 64, apply=True, home=home)
+    assert "gitlytics-local" not in cursor_cfg.read_text(encoding="utf-8")
+
+    # Apply with matching digest succeeds, backs up once, and preserves sibling server.
+    applied = apply_setup(plan, expected_digest=digest, apply=True, home=home)
+    assert len(applied) == 1
+    assert applied[0]["changed"] is True
+    assert (root / ".cursor" / "mcp.json.gitlytics.bak").exists()
+    data = json.loads(cursor_cfg.read_text(encoding="utf-8"))
+    assert "sibling" in data["mcpServers"]
+    assert "gitlytics-local" in data["mcpServers"]
+    assert list(home.iterdir()) == []
+
+    # Second plan + apply is a no-op (changed == 0).
+    plan_twice = plan_setup(root=root, agent="cursor", scope="project", mode="local", data_dir=str(root / "my data"), home=home)
+    apply_twice = apply_setup(plan_twice, expected_digest=compute_plan_digest(plan_twice), apply=True, home=home)
+    assert sum(1 for r in apply_twice if r["changed"]) == 0
+
+    # Target file modified after planning triggers stale-file-digest refusal.
+    plan_rm = plan_setup(root=root, agent="cursor", scope="project", mode="local", data_dir=str(root / "my data"), home=home, uninstall=True)
+    rm_digest = compute_plan_digest(plan_rm)
+    cursor_cfg.write_text(cursor_cfg.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="changed"):
+        apply_setup(plan_rm, expected_digest=rm_digest, apply=True, home=home)
+
+    # Fresh uninstall plan removes only the managed entry and keeps sibling intact.
+    plan_rm2 = plan_setup(root=root, agent="cursor", scope="project", mode="local", data_dir=str(root / "my data"), home=home, uninstall=True)
+    rm_res = apply_setup(plan_rm2, expected_digest=compute_plan_digest(plan_rm2), apply=True, home=home)
+    assert rm_res[0]["changed"] is True
+    after_rm = json.loads(cursor_cfg.read_text(encoding="utf-8"))
+    assert "sibling" in after_rm["mcpServers"]
+    assert "gitlytics-local" not in after_rm["mcpServers"]
+
+
+def test_plan_setup_preserves_jsonc_and_malformed_json_byte_for_byte(tmp_path: Path):
+    from gitlytics.cli.onboarding import apply_setup, compute_plan_digest, plan_setup
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    # 1. JSONC comment inside .json file
+    cursor_cfg = root / ".cursor" / "mcp.json"
+    cursor_cfg.parent.mkdir(parents=True)
+    jsonc_text = '{\n  // keep this comment\n  "mcpServers": {}\n}\n'
+    cursor_cfg.write_text(jsonc_text, encoding="utf-8")
+
+    plan = plan_setup(root=root, agent="cursor", scope="project", mode="local", home=tmp_path / "home")
+    assert plan[0]["action"] == "manual"
+    assert plan[0]["before_preview"] == plan[0]["after_preview"]
+    assert plan[0]["manual_instructions"]
+    res = apply_setup(plan, expected_digest=compute_plan_digest(plan), apply=True, home=tmp_path / "home")
+    assert res[0]["status"] == "manual"
+    assert res[0]["changed"] is False
+    assert cursor_cfg.read_text(encoding="utf-8") == jsonc_text
+
+    # 2. OpenCode .jsonc sibling file
+    oc_jsonc = root / "opencode.jsonc"
+    oc_text = '{\n  /* block comment */\n  "mcp": { "servers": {} }\n}\n'
+    oc_jsonc.write_text(oc_text, encoding="utf-8")
+    oc_plan = plan_setup(root=root, agent="opencode", scope="project", mode="local", home=tmp_path / "home")
+    assert oc_plan[0]["action"] == "manual"
+    assert oc_plan[0]["before_preview"] == oc_plan[0]["after_preview"]
+    oc_res = apply_setup(oc_plan, expected_digest=compute_plan_digest(oc_plan), apply=True, home=tmp_path / "home")
+    assert oc_res[0]["status"] == "manual"
+    assert oc_jsonc.read_text(encoding="utf-8") == oc_text
+
+
+def test_host_capabilities_and_opencode_plugin_template(tmp_path: Path):
+    from gitlytics.cli.agent_adapters import HOST_CAPABILITIES, get_host_capability
+    from gitlytics.cli.onboarding import install_opencode_plugin, uninstall_opencode_plugin
+    from gitlytics.integrations import OPENCODE_PLUGIN_TEMPLATE_PATH, read_opencode_plugin_template
+
+    for host in (
+        "opencode",
+        "claude",
+        "codex",
+        "cursor",
+        "antigravity",
+        "copilot",
+        "vscode",
+        "windsurf",
+        "gemini-cli",
+        "cline",
+        "roo-code",
+    ):
+        assert host in HOST_CAPABILITIES
+        cap = get_host_capability(host)
+        assert cap["capability_status"] in ("supported", "manual", "unsupported")
+
+    # Accurate pre-edit vs post-edit hook capabilities
+    assert get_host_capability("claude")["hooks"]["pre_edit"] is True
+    assert get_host_capability("codex")["hooks"]["pre_edit"] is True
+    assert get_host_capability("cursor")["hooks"]["post_edit"] is True
+    assert get_host_capability("cursor")["hooks"]["pre_edit"] is False
+    assert get_host_capability("nonexistent-client")["capability_status"] == "unsupported"
+
+    # OpenCode V2 local plugin template exists, stores no secrets, installs & uninstalls cleanly
+    assert OPENCODE_PLUGIN_TEMPLATE_PATH.is_file()
+    tpl = read_opencode_plugin_template()
+    assert "gitlytics" in tpl.lower()
+    assert "authorization" not in tpl.lower()
+
+    root = tmp_path / "oc proj"
+    root.mkdir()
+    preview = install_opencode_plugin(root, apply=False)
+    assert preview["status"] == "preview"
+    assert not (root / ".opencode" / "plugins" / "gitlytics.ts").exists()
+
+    installed = install_opencode_plugin(root, apply=True)
+    assert installed["status"] == "installed"
+    assert (root / ".opencode" / "plugins" / "gitlytics.ts").is_file()
+
+    removed = uninstall_opencode_plugin(root, apply=True)
+    assert removed["status"] == "removed"
+    assert not (root / ".opencode" / "plugins" / "gitlytics.ts").exists()
+
+
+def test_handle_init_command_requires_apply_in_non_interactive_mode(tmp_path: Path):
+    from gitlytics.cli.onboarding import handle_init_command
+
+    root = tmp_path / "proj"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+
+    out = io.StringIO()
+    err = io.StringIO()
+    args = SimpleNamespace(
+        agent="cursor",
+        scope="project",
+        mode="local",
+        dry_run=False,
+        non_interactive=True,
+        apply=False,
+        uninstall=False,
+        data_dir=str(root / "data"),
+        toolset=None,
+        as_json=True,
+    )
+    code = handle_init_command(args, stdin_is_tty=False, out=out, err=err, home=home, cwd=root, which=lambda _c: None)
+    assert code == 2
+    assert not (root / ".cursor" / "mcp.json").exists()
+    payload = json.loads(out.getvalue())
+    assert payload["applied"] is False
+    assert payload["plan_digest"]
+
+    out2 = io.StringIO()
+    args.apply = True
+    code2 = handle_init_command(args, stdin_is_tty=False, out=out2, err=err, home=home, cwd=root, which=lambda _c: None)
+    assert code2 == 0
+    assert (root / ".cursor" / "mcp.json").is_file()
+    payload2 = json.loads(out2.getvalue())
+    assert payload2["applied"] is True
+
+
+def test_onboarding_symlink_ancestor_custom_plugin_guard_uninstall_and_rollback(tmp_path: Path, monkeypatch):
+    from gitlytics.cli.onboarding import (
+        _is_safe_path,
+        apply_setup,
+        compute_plan_digest,
+        handle_init_command,
+        install_opencode_plugin,
+        plan_setup,
+    )
+
+    root = tmp_path / "proj"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+
+    # 1. Intermediate symlinked ancestor segment between root and target is rejected.
+    target = root / ".opencode" / "plugins" / "gitlytics.ts"
+    target.parent.mkdir(parents=True)
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == root / ".opencode")
+    safe, reason = _is_safe_path(target, root=root)
+    assert safe is False
+    assert "symlink" in (reason or "").lower()
+
+    # 2. _plan_single_agent checks _is_safe_path BEFORE read_bytes on jsonc_sibling and target_path.
+    oc_jsonc = root / "opencode.jsonc"
+    oc_jsonc.write_text('{"mcp": {}}\n', encoding="utf-8")
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == oc_jsonc)
+    read_called = []
+    real_read_bytes = Path.read_bytes
+
+    def _spy_read_bytes(self):
+        if self == oc_jsonc:
+            read_called.append(self)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _spy_read_bytes)
+    plan_oc = plan_setup(root=root, agent="opencode", scope="project", mode="local", home=home)
+    assert read_called == []
+    assert plan_oc[0]["action"] == "manual"
+    monkeypatch.undo()
+    oc_jsonc.unlink()
+
+    # 3. install_opencode_plugin never overwrites a user-customized gitlytics.ts without managed marker.
+    custom_plugin = "// user custom plugin\nexport default async () => ({});\n"
+    target.write_text(custom_plugin, encoding="utf-8")
+    res_skip = install_opencode_plugin(root, apply=True)
+    assert res_skip["status"] == "skipped"
+    assert target.read_text(encoding="utf-8") == custom_plugin
+
+    # 4. Managed plugin IS removed when uninstall=True via apply_setup for opencode.
+    target.unlink()
+    inst = install_opencode_plugin(root, apply=True)
+    assert inst["status"] == "installed"
+    rm_plan = plan_setup(root=root, agent="opencode", scope="project", mode="local", home=home, uninstall=True)
+    apply_setup(rm_plan, expected_digest=compute_plan_digest(rm_plan), apply=True, home=home)
+    assert not target.exists()
+
+    # 5. Multi-agent rollback on partial failure inside apply_setup.
+    cursor_cfg = root / ".cursor" / "mcp.json"
+    cursor_cfg.parent.mkdir(parents=True, exist_ok=True)
+    orig_cursor = '{"mcpServers": {"keep": {"url": "https://keep.example"}}}\n'
+    cursor_cfg.write_text(orig_cursor, encoding="utf-8")
+    multi_plan = plan_setup(root=root, agent="cursor,claude", scope="project", mode="local", home=home)
+    multi_digest = compute_plan_digest(multi_plan)
+
+    import gitlytics.cli.onboarding as ob_mod
+
+    real_write = ob_mod._atomic_write_text
+    calls = {"n": 0}
+
+    def _fail_second(path: Path, text: str) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("Simulated write failure on second agent")
+        real_write(path, text)
+
+    monkeypatch.setattr(ob_mod, "_atomic_write_text", _fail_second)
+    with pytest.raises(OSError, match="Simulated write failure"):
+        apply_setup(multi_plan, expected_digest=multi_digest, apply=True, home=home)
+    assert cursor_cfg.read_text(encoding="utf-8") == orig_cursor
+    monkeypatch.setattr(ob_mod, "_atomic_write_text", real_write)
+
+    # 6. handle_init_command catches OSError cleanly and returns 1.
+    def _raise_os(*args, **kwargs):
+        raise OSError("Disk full")
+
+    monkeypatch.setattr(ob_mod, "apply_setup", _raise_os)
+    err = io.StringIO()
+    out = io.StringIO()
+    args = SimpleNamespace(
+        agent="cursor",
+        scope="project",
+        mode="local",
+        dry_run=False,
+        non_interactive=True,
+        apply=True,
+        uninstall=False,
+        data_dir=str(root / "data"),
+        toolset=None,
+        as_json=True,
+    )
+    assert handle_init_command(args, stdin_is_tty=False, out=out, err=err, home=home, cwd=root, which=lambda _c: None) == 1
+    assert "Disk full" in err.getvalue()
+
+
+def test_opencode_server_ts_rejects_dash_and_nul_target_path():
+    from gitlytics.integrations import read_opencode_plugin_template
+
+    tpl = read_opencode_plugin_template()
+    assert 'startsWith("-")' in tpl
+    assert 'includes("\\0")' in tpl
+
+
+def test_agent_adapter_guards_empty_command():
+    with pytest.raises(ValueError, match="command"):
+        ADAPTERS["cursor"].render_snippet(
+            ServerEntry(key="gitlytics-local", url=None, command=[]),
+            "global",
+        )
+    with pytest.raises(ValueError, match="command"):
+        ADAPTERS["antigravity"].render_snippet(
+            ServerEntry(key="gitlytics-local", url=None, command=[]),
+            "global",
+        )
+    with pytest.raises(ValueError, match="command"):
+        ADAPTERS["vscode"].render_snippet(
+            ServerEntry(key="gitlytics-local", url=None, command=[]),
+            "global",
+        )
+    with pytest.raises(ValueError, match="command"):
+        ADAPTERS["claude"]._json_value(
+            ServerEntry(key="gitlytics-local", url=None, command=[]),
+        )
+    with pytest.raises(ValueError, match="command"):
+        ADAPTERS["codex"].render_snippet(
+            ServerEntry(key="gitlytics-local", url=None, command=[]),
+            "project",
+        )

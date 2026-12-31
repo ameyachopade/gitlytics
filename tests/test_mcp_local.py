@@ -235,5 +235,17 @@ def test_local_vault_granularity_pruning_summary_resources_prompts_and_batch(tmp
     batch_resp = json.loads(out_buf.getvalue().strip())
     assert [r["id"] for r in batch_resp] == [10, 11, 12, 13]
     assert len(batch_resp[0]["result"]["resources"]) == 5
-    assert len(batch_resp[2]["result"]["prompts"]) == 4
+    prompt_names = {p["name"] for p in batch_resp[2]["result"]["prompts"]}
+    assert prompt_names == {
+        "audit_local_vault",
+        "create_badge_row",
+        "pre_commit_guard",
+        "release_readiness_audit",
+        "understand_repository",
+        "prepare_commit",
+        "explain_changes",
+        "recommend_tests",
+        "investigate_hotspot",
+        "prepare_release",
+    }
     assert "local_widget_embed" in batch_resp[3]["result"]["messages"][0]["content"]["text"]

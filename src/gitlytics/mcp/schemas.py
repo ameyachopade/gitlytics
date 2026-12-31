@@ -56,7 +56,127 @@ VALID_BATCH_LAYOUTS = frozenset({"none", "inline_markdown", "centered_html"})
 VALID_BATCH_ERROR_MODES = frozenset({"partial", "fail_fast"})
 VALID_BUCKET_FILTERS = ("source_code", "tests", "docs", "config_manifest", "all")
 VALID_PROFILE_MODES = ("auto", "solo_oss", "team")
-VALID_RESPONSE_FORMATS = ("concise", "detailed")
+VALID_RESPONSE_PROFILES = ("minimal", "concise", "detailed", "evidence", "custom")
+VALID_RESPONSE_FORMATS = VALID_RESPONSE_PROFILES
+VALID_LOCAL_ANALYZE_ACTIONS = ("analyze", "context", "ownership", "compare", "workspace_summary")
+VALID_LOCAL_VAULT_ACTIONS = ("summary", "vault_status")
+
+_MANDATORY_PRIORITY_KEYS: tuple[str, ...] = (
+    "decision",
+    "blockers",
+    "would_block",
+    "risk_level",
+    "verdict",
+    "status",
+    "error",
+    "code",
+)
+_SECONDARY_PRIORITY_KEYS: tuple[str, ...] = (
+    "omissions",
+    "sources",
+    "coverage",
+    "next_cursor",
+    "revision",
+    "head_sha",
+    "repo_name",
+    "branch",
+    "warnings",
+    "reasons",
+    "suggested_test_commands",
+    "meta",
+)
+
+
+def format_result(
+    payload: dict[str, Any],
+    *,
+    profile: str = "concise",
+    budget: int | None = None,
+    fields: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Shape a local MCP tool payload by profile/budget while preserving mandatory blockers."""
+    import copy
+    import json
+
+    clean_profile = str(profile or "concise").strip().lower()
+    if clean_profile not in VALID_RESPONSE_PROFILES:
+        raise LocalMcpToolError(
+            f"Unsupported response profile: {profile!r}.",
+            code="invalid_arguments",
+            suggestion=f"Use one of: {', '.join(VALID_RESPONSE_PROFILES)}.",
+        )
+
+    data = copy.deepcopy(dict(payload or {}))
+    mandatory_present = {k: data[k] for k in _MANDATORY_PRIORITY_KEYS if k in data}
+    secondary_present = {k: data[k] for k in _SECONDARY_PRIORITY_KEYS if k in data}
+
+    if clean_profile == "minimal":
+        out: dict[str, Any] = {**mandatory_present}
+        for key in ("omissions", "sources", "coverage", "next_cursor", "revision", "meta"):
+            if key in secondary_present:
+                out[key] = secondary_present[key]
+    elif clean_profile == "custom":
+        out = {**mandatory_present}
+        for field_name in fields or ():
+            if field_name in data:
+                out[field_name] = data[field_name]
+        if "meta" in data and "meta" not in out:
+            out["meta"] = data["meta"]
+    elif clean_profile == "evidence":
+        out = {**mandatory_present, **secondary_present}
+        for key in ("findings", "matched_rules", "breaking_symbols", "impacted_tests", "evidence", "files"):
+            if key in data:
+                out[key] = data[key]
+    else:
+        # concise and detailed preserve all fields unless budget trims supporting rows.
+        out = data
+
+    meta = dict(out.get("meta") or {}) if isinstance(out.get("meta"), dict) else {}
+    meta["response_format"] = clean_profile
+    out["meta"] = meta
+
+    if budget is not None:
+        safe_budget = int(budget)
+        if safe_budget <= 0:
+            raise LocalMcpToolError(
+                "Response budget must be a positive integer.",
+                code="response_budget_exceeded",
+            )
+        mandatory_size = len(json.dumps(mandatory_present, separators=(",", ":"), default=str))
+        if mandatory_present and mandatory_size > safe_budget:
+            raise LocalMcpToolError(
+                f"Mandatory blockers/decisions ({mandatory_size} chars) exceed response budget ({safe_budget} chars).",
+                code="response_budget_exceeded",
+                suggestion="Increase budget so mandatory blockers and decisions can fit.",
+            )
+
+        current_size = len(json.dumps(out, separators=(",", ":"), default=str))
+        if current_size > safe_budget:
+            protected = set(_MANDATORY_PRIORITY_KEYS) | {"meta", "omissions"}
+            removable = [k for k in list(out.keys()) if k not in protected and k not in _SECONDARY_PRIORITY_KEYS]
+            removable += [k for k in list(out.keys()) if k in _SECONDARY_PRIORITY_KEYS and k not in protected]
+            omissions = list(out.get("omissions") or []) if isinstance(out.get("omissions"), list) else []
+            trimmed_count = 0
+            for key in removable:
+                if current_size <= safe_budget:
+                    break
+                out.pop(key, None)
+                omissions.append(f"budget_trimmed:{key}")
+                trimmed_count += 1
+                out["omissions"] = omissions
+                out["meta"] = {**meta, "truncated": True}
+                current_size = len(json.dumps(out, separators=(",", ":"), default=str))
+            if current_size > safe_budget and trimmed_count > 0:
+                compact_omissions = [f"budget_trimmed_count:{trimmed_count}"]
+                out["omissions"] = compact_omissions
+                current_size = len(json.dumps(out, separators=(",", ":"), default=str))
+            if current_size > safe_budget:
+                raise LocalMcpToolError(
+                    f"Mandatory response content ({current_size} chars) exceeds response budget ({safe_budget} chars).",
+                    code="response_budget_exceeded",
+                )
+
+    return out
 
 LOCAL_BATCH_DEFAULT_KEYS = frozenset(
     {
@@ -224,6 +344,12 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "days": {"type": "integer", "minimum": 1, "maximum": 3650, "default": 90},
+                "action": {
+                    "type": "string",
+                    "enum": list(VALID_LOCAL_VAULT_ACTIONS),
+                    "default": "summary",
+                    "description": "Vault inspection action ('summary' or 'vault_status').",
+                },
             },
             "additionalProperties": False,
         },
@@ -452,7 +578,38 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": list(VALID_RESPONSE_FORMATS),
                     "default": "concise",
-                    "description": "Response detail level ('concise' or 'detailed').",
+                    "description": "Response detail profile ('minimal', 'concise', 'detailed', 'evidence', or 'custom').",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": list(VALID_LOCAL_ANALYZE_ACTIONS),
+                    "default": "analyze",
+                    "description": "Offline analysis mode ('analyze', 'context', 'ownership', 'compare', or 'workspace_summary').",
+                },
+                "base_ref": {
+                    "type": "string",
+                    "description": "Optional base Git ref for context or compare actions.",
+                },
+                "head_ref": {
+                    "type": "string",
+                    "default": "HEAD",
+                    "description": "Optional head Git ref for compare action.",
+                },
+                "budget": {
+                    "type": "integer",
+                    "minimum": 20,
+                    "maximum": 100000,
+                    "description": "Optional response/context token budget.",
+                },
+                "fields": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional field list when response_format='custom'.",
+                },
+                "roots": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional explicit repository paths for action='workspace_summary'.",
                 },
             },
             "additionalProperties": False,
@@ -893,6 +1050,56 @@ LOCAL_PROMPT_DEFINITIONS: list[dict[str, Any]] = [
             {"name": "since_tag", "description": "Optional base tag or ref to diff against HEAD.", "required": False},
         ],
     },
+    {
+        "name": "understand_repository",
+        "title": "Understand Repository Offline",
+        "description": "Gather offline architecture, hotspots, ownership, and context for a local Git repository.",
+        "arguments": [
+            {"name": "path", "description": "Local repository path inside the workspace (default '.').", "required": False},
+        ],
+    },
+    {
+        "name": "prepare_commit",
+        "title": "Prepare Commit With Risk Guard",
+        "description": "Review staged changes, risk blockers, and impacted tests before committing.",
+        "arguments": [
+            {"name": "path", "description": "Local repository path inside the workspace (default '.').", "required": False},
+            {"name": "staged", "description": "Inspect staged changes when 'true' (default 'true').", "required": False},
+        ],
+    },
+    {
+        "name": "explain_changes",
+        "title": "Explain Local Changes and Risk",
+        "description": "Build an offline context packet explaining changed files, coupling, and risk reasons.",
+        "arguments": [
+            {"name": "path", "description": "Local repository path inside the workspace (default '.').", "required": False},
+        ],
+    },
+    {
+        "name": "recommend_tests",
+        "title": "Recommend Impacted Tests",
+        "description": "Map changed or staged files to impacted tests and suggested commands without executing them.",
+        "arguments": [
+            {"name": "path", "description": "Local repository path inside the workspace (default '.').", "required": False},
+        ],
+    },
+    {
+        "name": "investigate_hotspot",
+        "title": "Investigate Code Hotspot",
+        "description": "Inspect high-churn hotspots, temporal coupling, and file ownership offline.",
+        "arguments": [
+            {"name": "path", "description": "Local repository path inside the workspace (default '.').", "required": False},
+        ],
+    },
+    {
+        "name": "prepare_release",
+        "title": "Prepare Release Readiness Check",
+        "description": "Verify breaking symbol changes, hotspot overlap, and release readiness offline before tagging.",
+        "arguments": [
+            {"name": "path", "description": "Local repository path inside the workspace (default '.').", "required": False},
+            {"name": "since_tag", "description": "Optional base tag or ref to diff against HEAD.", "required": False},
+        ],
+    },
 ]
 
 __all__ = [
@@ -914,10 +1121,14 @@ __all__ = [
     "VALID_BATCH_LAYOUTS",
     "VALID_BUCKET_FILTERS",
     "VALID_GRANULARITIES",
+    "VALID_LOCAL_ANALYZE_ACTIONS",
     "VALID_LOCAL_TOOLSET_NAMES",
+    "VALID_LOCAL_VAULT_ACTIONS",
     "VALID_OUTPUT_FORMATS",
     "VALID_PROFILE_MODES",
     "VALID_RESPONSE_FORMATS",
+    "VALID_RESPONSE_PROFILES",
     "VALID_WIDGET_KINDS",
+    "format_result",
     "resolve_local_tool_name",
 ]

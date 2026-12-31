@@ -92,3 +92,62 @@ def test_ci01_release_is_built_from_the_declared_version() -> None:
     assert "rm -rf build dist" in text
     assert "python -m build" in text
     assert "twine upload" not in text
+
+
+def test_packaging_workflow_verifies_opencode_template_and_py_typed() -> None:
+    packaging = WORKFLOWS_DIR / "packaging.yml"
+    text = packaging.read_text(encoding="utf-8")
+    assert "gitlytics/py.typed" in text
+    assert "gitlytics/integrations/opencode/server.ts" in text
+    assert "gitlytics/static/index.html" in text
+
+
+def test_cli_wires_new_offline_commands_and_preserves_mcp_stdio_and_uninstall(tmp_path: Path) -> None:
+    import json
+
+    from gitlytics.cli.onboarding import apply_setup, compute_plan_digest, plan_setup
+    from gitlytics.cli.parser import build_parser
+
+    parser = build_parser()
+
+    # Bare mcp + flags still parse without mcp_action
+    a_mcp = parser.parse_args(["mcp", "--data-dir", "./data", "--readonly", "--lockdown"])
+    assert a_mcp.command == "mcp"
+    assert a_mcp.mcp_action is None
+    assert a_mcp.readonly is True
+    assert a_mcp.lockdown is True
+
+    # Diagnostic mcp actions parse cleanly
+    a_mcp_list = parser.parse_args(["mcp", "list-tools", "--json"])
+    assert a_mcp_list.command == "mcp"
+    assert a_mcp_list.mcp_action == "list-tools"
+
+    # New CLI commands parse cleanly
+    assert parser.parse_args(["init", "--agent", "cursor", "--scope", "project", "--dry-run"]).command == "init"
+    assert parser.parse_args(["doctor", "--agents", "--mcp", "--hooks", "--offline", "--json"]).offline is True
+    assert parser.parse_args(["context", "--staged", "--budget", "2000", "--json"]).command == "context"
+    assert parser.parse_args(["explain-risk", "--json"]).command == "explain-risk"
+    assert parser.parse_args(["changes", "--json"]).command == "changes"
+    assert parser.parse_args(["hotspots", "--days", "30", "--json"]).command == "hotspots"
+    assert parser.parse_args(["ownership", "--days", "30", "--json"]).command == "ownership"
+    assert parser.parse_args(["coupling", "--days", "30", "--json"]).command == "coupling"
+    assert parser.parse_args(["compare", "--json"]).command == "compare"
+    assert parser.parse_args(["summary", "--json"]).command == "summary"
+    assert parser.parse_args(["workspace", "list", "--json"]).workspace_action == "list"
+    assert parser.parse_args(["vault", "status", "--data-dir", "./data", "--json"]).vault_command == "status"
+    assert parser.parse_args(["dashboard", "--terminal", "--no-color"]).terminal is True
+
+    # Uninstallation preserves unmanaged sibling settings
+    proj = tmp_path / "proj"
+    cfg = proj / ".cursor" / "mcp.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        json.dumps({"mcpServers": {"unmanaged": {"url": "https://example.org/mcp"}}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    p_add = plan_setup(root=proj, agent="cursor", scope="project", mode="local", data_dir="./data")
+    apply_setup(p_add, expected_digest=compute_plan_digest(p_add), apply=True)
+    p_rm = plan_setup(root=proj, agent="cursor", scope="project", mode="local", data_dir="./data", uninstall=True)
+    apply_setup(p_rm, expected_digest=compute_plan_digest(p_rm), apply=True)
+    after = json.loads(cfg.read_text(encoding="utf-8"))
+    assert after == {"mcpServers": {"unmanaged": {"url": "https://example.org/mcp"}}}

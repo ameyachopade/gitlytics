@@ -61,6 +61,7 @@ from .vault_tools import (
     aggregate_weekly_rows as _aggregate_weekly_rows,
     csv_archive_may_overlap_cutoff as _csv_archive_may_overlap_cutoff,
     list_vault_files,
+    local_vault_status,
     query_csv_vault,
     read_vault_csv_cached as _read_vault_csv_cached,
 )
@@ -764,7 +765,7 @@ class LocalMcpServer:
                 "description": LOCAL_PROMPT_DEFINITIONS[1]["description"],
                 "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
             }
-        if name == "pre_commit_guard":
+        if name in ("pre_commit_guard", "prepare_commit"):
             repo_path = _validate_prompt_path(args.get("path"))
             raw_staged = args.get("staged", True)
             if isinstance(raw_staged, bool):
@@ -791,7 +792,7 @@ class LocalMcpServer:
                 "description": LOCAL_PROMPT_DEFINITIONS[2]["description"],
                 "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
             }
-        if name == "release_readiness_audit":
+        if name in ("release_readiness_audit", "prepare_release"):
             repo_path = _validate_prompt_path(args.get("path"))
             since_tag = _validate_prompt_since_tag(args.get("since_tag"))
             tag_arg = f", since_tag='{since_tag}'" if since_tag else ""
@@ -805,6 +806,52 @@ class LocalMcpServer:
             )
             return {
                 "description": LOCAL_PROMPT_DEFINITIONS[3]["description"],
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+            }
+        if name == "understand_repository":
+            repo_path = _validate_prompt_path(args.get("path"))
+            text = (
+                f"Understand the local repository at '{repo_path}' offline.\n"
+                f"1. Call local_repo_analyze(path='{repo_path}', action='context') to inspect structure, hotspots, and warnings.\n"
+                f"2. Call local_repo_analyze(path='{repo_path}', action='ownership') to map key owners and bus factor.\n"
+                "3. Summarize architecture hotspots and safe entry points."
+            )
+            return {
+                "description": "Gather offline architecture, hotspots, ownership, and context for a local Git repository.",
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+            }
+        if name == "explain_changes":
+            repo_path = _validate_prompt_path(args.get("path"))
+            text = (
+                f"Explain current changes and risk in '{repo_path}' offline.\n"
+                f"1. Call local_repo_analyze(path='{repo_path}', action='context', staged=True) to gather context, blockers, and reasons.\n"
+                "2. Summarize changed files, coupling partners, and risk factors."
+            )
+            return {
+                "description": "Build an offline context packet explaining changed files, coupling, and risk reasons.",
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+            }
+        if name == "recommend_tests":
+            repo_path = _validate_prompt_path(args.get("path"))
+            text = (
+                f"Recommend impacted tests for '{repo_path}' without executing them.\n"
+                f"1. Call local_test_impact(path='{repo_path}', staged=True) to map changed files to impacted tests.\n"
+                "2. Present suggested test commands and any test-deletion guard warnings."
+            )
+            return {
+                "description": "Map changed or staged files to impacted tests and suggested commands without executing them.",
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+            }
+        if name == "investigate_hotspot":
+            repo_path = _validate_prompt_path(args.get("path"))
+            text = (
+                f"Investigate code hotspots in '{repo_path}' offline.\n"
+                f"1. Call local_repo_analyze(path='{repo_path}', days=90) to inspect high-churn hotspots and temporal coupling.\n"
+                f"2. Call local_repo_analyze(path='{repo_path}', action='ownership') to check ownership concentration.\n"
+                "3. Summarize top hotspots and actionable stabilization steps."
+            )
+            return {
+                "description": "Inspect high-churn hotspots, temporal coupling, and file ownership offline.",
                 "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
             }
         return None
@@ -881,12 +928,16 @@ class LocalMcpServer:
             try:
                 result: Optional[dict[str, Any]] = None
                 if canonical_name == "local_vault_summary":
-                    summary_data = self._query_csv_vault(
-                        days=arguments.get("days", 90),
-                        granularity="summary",
-                    )
-                    summary_data["files"] = self._list_vault_files()
-                    result = self._finalize_result(summary_data)
+                    vault_action = str(arguments.get("action") or "summary").strip().lower()
+                    if vault_action == "vault_status":
+                        result = self._finalize_result(local_vault_status(self.data_dir))
+                    else:
+                        summary_data = self._query_csv_vault(
+                            days=arguments.get("days", 90),
+                            granularity="summary",
+                        )
+                        summary_data["files"] = self._list_vault_files()
+                        result = self._finalize_result(summary_data)
                 elif canonical_name == "local_query_csv_vault":
                     result = self._finalize_result(
                         self._query_csv_vault(
@@ -988,6 +1039,12 @@ class LocalMcpServer:
                             bucket_filter=str(arguments.get("bucket_filter") or "source_code"),
                             profile_mode=str(arguments.get("profile_mode") or "auto"),
                             response_format=str(arguments.get("response_format") or "concise"),
+                            action=str(arguments.get("action") or "analyze"),
+                            base_ref=arguments.get("base_ref"),
+                            head_ref=str(arguments.get("head_ref") or "HEAD"),
+                            budget=arguments.get("budget"),
+                            fields=arguments.get("fields"),
+                            roots=arguments.get("roots"),
                             allowed_root=self._get_allowed_root(),
                         )
                     )

@@ -128,6 +128,37 @@ def list_vault_files(data_dir: Path) -> list[dict[str, Any]]:
     return files
 
 
+def local_vault_status(data_dir: Path) -> dict[str, Any]:
+    """Return read-only CSV vault status, file inventory, and integrity counts without mutating archives."""
+    from gitlytics.core.vault_maintenance import inspect_vault
+
+    files = list_vault_files(data_dir)
+    total_bytes = sum(int(item.get("size_bytes") or 0) for item in files)
+    inspection = inspect_vault(data_dir)
+    schema_versions = sorted(
+        {str(f.get("schema")) for f in (inspection.get("files") or []) if f.get("schema")}
+    )
+    missing_dates_count = sum(
+        len(dates) for dates in (inspection.get("missing_dates") or {}).values()
+    )
+    return {
+        "data_dir": str(data_dir),
+        "exists": bool(data_dir.exists() and data_dir.is_dir()),
+        "files_count": len(files),
+        "total_bytes": total_bytes,
+        "files": files,
+        "schema_versions": schema_versions,
+        "missing_dates_count": missing_dates_count,
+        "identical_duplicates_count": len(inspection.get("identical_duplicates") or []),
+        "conflicts_count": len(inspection.get("conflicting_observations") or []),
+        "invalid_rows_count": len(inspection.get("invalid_rows") or []),
+        "meta": {
+            "source": "local_csv_vault",
+            "truncated": False,
+        },
+    }
+
+
 def _cursor_checksum(
     granularity: str,
     offset: int,

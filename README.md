@@ -46,6 +46,8 @@ Pure-Git AST architecture audits, PR risk gates, 365+ day traffic vaults, local 
 pip install gitlytics                # Core CLI, AST intelligence & Python SDK
 pip install "gitlytics[dashboard]"   # Adds the local React + FastAPI web studio
 pip install "gitlytics[mcp]"         # Optional extra marker for local stdio MCP
+pipx install gitlytics               # Isolated global CLI install (macOS / Linux / Windows)
+uvx gitlytics analyze .              # Ephemeral zero-install offline run
 ```
 
 Run your first three commands in under a minute:
@@ -136,10 +138,14 @@ The PyPI wheel (`gitlytics`) is strictly focused on **local intelligence, teleme
 | `sync` | Deduplicate and archive daily snapshots to local CSV / JSON (supports `--schedule-cron`) | `gitlytics sync --token "$GITHUB_TOKEN" --data-dir ./data --schedule-cron "0 23 * * *"` |
 | `stars` | Retrieve cumulative stargazer trajectory for any repository | `gitlytics stars owner/repo --token "$GITHUB_TOKEN"` |
 | `report` | Generate consolidated summary reports from local vaults | `gitlytics report --data-dir ./data` |
-| `doctor` | Validate environment, token scopes, and local vault health | `gitlytics doctor` |
-| `dashboard` | Serve the local React + FastAPI web studio (`127.0.0.1` by default) | `gitlytics dashboard` |
-| `mcp` | Launch the local stdio MCP server for AI coding agents | `gitlytics mcp --data-dir ./data` |
-| `setup` | Detect coding agents and configure Gitlytics MCP safely (alias `install-mcp`) | `gitlytics setup` |
+| `doctor` | Validate environment, token scopes, coding-agent setup (`--agents --mcp --hooks --offline`), and local vault health | `gitlytics doctor --offline --agents --mcp --hooks` |
+| `init` | Reversible, digest-verified coding-agent MCP setup (`--dry-run`, `--apply`, `--uninstall`) | `gitlytics init --agent cursor --scope project --mode local --dry-run` |
+| `context` | Build a bounded offline context packet (`explain-risk`, `changes`, `hotspots`, `ownership`, `coupling`, `compare`, `summary`) | `gitlytics context --staged --budget 4000 --json` |
+| `workspace` | Register and analyze explicit local repository roots offline (`init`, `list`, `analyze`, `report`) | `gitlytics workspace analyze --days 30 --json` |
+| `vault` | Inspect, back up, restore, import, export, repair, or migrate local CSV vaults (preview by default) | `gitlytics vault status --data-dir ./data --json` |
+| `dashboard` | Serve the local React + FastAPI web studio (`127.0.0.1` by default) or offline `--terminal` view | `gitlytics dashboard --terminal` |
+| `mcp` | Launch the local stdio MCP server or run offline diagnostics (`check`, `list-tools`, `capabilities`, `diagnose`) | `gitlytics mcp check --json` |
+| `setup` | Detect coding agents and configure Gitlytics MCP safely (alias `install-mcp`, supports `--uninstall`) | `gitlytics setup --uninstall` |
 
 ### Offline Intelligence Modules
 

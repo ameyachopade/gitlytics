@@ -64,6 +64,8 @@ dashboard = [
 # Optional extra marker for local stdio MCP server (`gitlytics mcp`).
 # Uses zero external runtime dependencies beyond core gitlytics.
 mcp = []
+# Optional extra marker for terminal dashboard (`gitlytics dashboard --terminal`).
+terminal = []
 dev = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
@@ -92,7 +94,7 @@ exclude = [
 ]
 
 [tool.setuptools.package-data]
-"gitlytics" = ["py.typed", "static/**/*", "static/*"]
+"gitlytics" = ["py.typed", "integrations/opencode/*.ts", "static/**/*", "static/*"]
 
 [tool.pytest.ini_options]
 # Only collect files that match the offline test naming convention.

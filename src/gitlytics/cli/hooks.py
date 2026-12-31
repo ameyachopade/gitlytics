@@ -438,10 +438,12 @@ def run_hook_check(
     stdin_text: str | None = None,
     blocking: bool = False,
     budget_ms: float = 250.0,
+    skip_reason: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Evaluate bounded offline pre-edit risk warnings and return (exit_code, json_payload)."""
     start = time.monotonic()
     deadline = start + (max(10.0, float(budget_ms)) / 1000.0)
+    clean_skip_reason = (skip_reason or "").strip() or None
 
     def _finish(
         status: str,
@@ -451,6 +453,8 @@ def run_hook_check(
         warnings: list[dict[str, Any]] | None = None,
         should_block: bool = False,
         summary: str = "",
+        skip_denied: bool = False,
+        incomplete: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         elapsed_ms = round((time.monotonic() - start) * 1000.0, 2)
         exit_code = 2 if (blocking and should_block) else 0
@@ -464,6 +468,9 @@ def run_hook_check(
             "warnings": warnings or [],
             "risk_level": risk_level,
             "summary": summary,
+            "incomplete": bool(incomplete or status == "incomplete"),
+            "skip_reason": clean_skip_reason,
+            "skip_denied": bool(skip_denied),
         }
         return exit_code, payload
 
@@ -518,6 +525,7 @@ def run_hook_check(
     warnings: list[dict[str, Any]] = []
     highest_rank = _SEVERITY_RANK["low"]
     should_block = False
+    mandatory_triggered = False
     result_status = "ok"
 
     # 1. Local .gitlytics.yml / .gitlytics.yaml rule evaluation.
@@ -528,14 +536,18 @@ def run_hook_check(
         if not matched:
             continue
         sev = str(rule.severity or "medium").lower()
+        is_mandatory = bool(getattr(rule, "mandatory", False)) or sev == "critical"
         highest_rank = max(highest_rank, _SEVERITY_RANK.get(sev, 2))
-        if sev in ("high", "critical"):
+        if sev in ("high", "critical") or is_mandatory:
             should_block = True
+        if is_mandatory:
+            mandatory_triggered = True
         warnings.append(
             {
                 "kind": "policy_rule",
                 "rule_id": rule.id,
                 "severity": sev,
+                "mandatory": is_mandatory,
                 "files": matched[:10],
                 "message": rule.message or f"Matched policy rule '{rule.id}' ({rule.pattern}).",
             }
@@ -569,17 +581,25 @@ def run_hook_check(
                     }
                 )
 
-    if blocking and not deletion_check_completed:
+    incomplete = False
+    if not deletion_check_completed:
+        incomplete = True
         result_status = "incomplete"
-        highest_rank = max(highest_rank, _SEVERITY_RANK["high"])
-        should_block = True
+        if blocking:
+            highest_rank = max(highest_rank, _SEVERITY_RANK["high"])
+            should_block = True
+            msg = "Staged test-deletion check did not complete within the budget; failing closed in blocking mode."
+            sev = "high"
+        else:
+            msg = "Staged test-deletion check did not complete within the budget (advisory)."
+            sev = "medium"
         warnings.append(
             {
                 "kind": "incomplete_check",
                 "rule_id": "staged-test-deletion-unavailable",
-                "severity": "high",
+                "severity": sev,
                 "files": [],
-                "message": "Staged test-deletion check did not complete within the budget; failing closed in blocking mode.",
+                "message": msg,
             }
         )
 
@@ -616,6 +636,14 @@ def run_hook_check(
 
     rank_to_level = {0: "low", 1: "low", 2: "medium", 3: "high", 4: "critical"}
     risk_level = rank_to_level.get(highest_rank, "low")
+    skip_denied = False
+    if clean_skip_reason:
+        if mandatory_triggered or (blocking and result_status == "incomplete"):
+            skip_denied = True
+        else:
+            should_block = False
+            result_status = "skipped_with_reason"
+
     summary = (
         f"Flagged {len(warnings)} warning(s) across {len(checked_files)} file(s) (risk={risk_level})."
         if warnings
@@ -628,6 +656,8 @@ def run_hook_check(
         warnings=warnings,
         should_block=should_block,
         summary=summary,
+        skip_denied=skip_denied,
+        incomplete=incomplete,
     )
 
 
