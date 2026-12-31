@@ -1,6 +1,7 @@
-# Core runtime dependencies for Gitlytics (Long-Term Support)
+# Core runtime dependencies for Gitlytics.
+# pandas and numpy are optional extras, not core requirements.
+# DataFrame helpers: pip install "gitlytics[dataframe]"
+# Local dashboard: pip install "gitlytics[dashboard]"
 requests>=2.34.2
 certifi>=2026.11.20
-pandas>=3.1.1
-numpy>=2.4.6
 croniter>=7.0.0

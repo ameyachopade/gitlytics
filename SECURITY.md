@@ -6,8 +6,8 @@ This repository is part of the **Gitlytics Ecosystem**. Security issues in any G
 
 | Version | Supported |
 | :--- | :--- |
-| `0.9.x` (latest) | Yes |
-| `< 0.9.0` | No |
+| `0.16.x` (latest) | Yes |
+| `< 0.16.0` | No |
 
 ## Security Controls in `gitlytics`
 

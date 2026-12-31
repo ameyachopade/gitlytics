@@ -6,7 +6,7 @@
 
 ### Git Intelligence for Teams & AI Agents
 
-Pure-Git AST architecture audits, PR risk gates, 365+ day traffic vaults, local React dashboard, and stdio MCP server - plus hosted Code Guard, Security Deep Scan, Triage Inbox, and live SVG cards.
+Pure-Git architecture audits, PR risk gates, 365+ day traffic vaults, local React dashboard, and stdio MCP server - plus hosted Code Guard, Security Deep Scan, Triage Inbox, and live SVG cards. Version 0.16.0.
 
 [![Python](https://api.gitlytics.dev/api/badge/tech.svg?slug=python&style=icon_label_value&label=Python&value=3.11%2B&theme=gitlytics-dark&variant=clay)](https://www.python.org/)
 [![FastAPI](https://api.gitlytics.dev/api/badge/tech.svg?slug=fastapi&style=icon_label_value&label=Backend&value=FastAPI&theme=gitlytics-dark&variant=clay)](https://fastapi.tiangolo.com/)
@@ -43,12 +43,14 @@ Pure-Git AST architecture audits, PR risk gates, 365+ day traffic vaults, local 
 ## ⚡ Quickstart
 
 ```bash
-pip install gitlytics                # Core CLI, AST intelligence & Python SDK
+pip install gitlytics                # Core CLI, SDK, vault, and local stdio MCP (Python 3.11+)
+pip install "gitlytics[dataframe]"   # pandas DataFrame helpers (`fetch_traffic`, `read_csv_df`)
 pip install "gitlytics[dashboard]"   # Adds the local React + FastAPI web studio
-pip install "gitlytics[mcp]"         # Optional extra marker for local stdio MCP
 pipx install gitlytics               # Isolated global CLI install (macOS / Linux / Windows)
 uvx gitlytics analyze .              # Ephemeral zero-install offline run
 ```
+
+The `[mcp]` extra is an empty compatibility marker. Local stdio MCP ships in the core package.
 
 Run your first three commands in under a minute:
 
@@ -72,7 +74,7 @@ gitlytics sync --token "$GITHUB_TOKEN" --data-dir ./data
 flowchart LR
     subgraph Local["Local / CI (pip install gitlytics)"]
         direction TB
-        CLI["gitlytics CLI<br/>analyze · gate · release-check<br/>fetch · sync · stars · coverage"]
+        CLI["gitlytics CLI<br/>analyze · gate · release-check<br/>fetch · sync · vault · coverage"]
         SDK["Python SDK<br/>fetch_traffic · sync<br/>fetch_star_history"]
         DASH["Local Dashboard<br/>127.0.0.1 React + FastAPI"]
         STDIO["Stdio MCP Server<br/>gitlytics mcp"]
@@ -85,7 +87,7 @@ flowchart LR
 
     subgraph Cloud["Hosted Cloud (optional)"]
         direction TB
-        APP["dashboard.gitlytics.dev<br/>Code Guard · Deep Scan<br/>Triage Inbox · Cloud AST"]
+        APP["dashboard.gitlytics.dev<br/>Code Guard · Deep Scan<br/>Triage Inbox"]
         API["api.gitlytics.dev<br/>MCP OAuth 2.1 · 50 SVG Cards<br/>200 Tech Badges · Alerts"]
     end
 
@@ -106,46 +108,56 @@ flowchart LR
 
 ## 🧱 Local Package vs. Hosted Cloud
 
-The PyPI wheel (`gitlytics`) is strictly focused on **local intelligence, telemetry archiving, the Python SDK, the local dashboard, and stdio MCP** - it does **not** bundle the cloud scanners or the SVG card renderer.
+The PyPI wheel (`gitlytics` 0.16.0) is strictly focused on **local intelligence, telemetry archiving, the Python SDK, the local dashboard, and stdio MCP** - it does **not** bundle the cloud scanners or the hosted SVG card engine.
 
 | Capability | Where It Runs | Token / Auth |
 | :--- | :--- | :--- |
-| `analyze`, `gate`, `release-check` (AST, cycles, DORA, CODEOWNERS, Agent Readiness) | **Local (`gitlytics`)** | None - 100% offline |
-| `fetch`, `sync`, `stars`, `doctor`, `report` (traffic CSV vaults & cron sync) | **Local (`gitlytics`)** | GitHub PAT |
-| `coverage upload` (compact LCOV / Cobertura ≤ 50 KB) | **Local / CI (`gitlytics`)** | Zero-secret GitHub Actions OIDC |
+| `analyze`, `gate`, `release-check` (cycles, DORA, CODEOWNERS, Agent Readiness) | **Local (`gitlytics`)** | None - 100% offline |
+| `fetch`, `sync`, `stars`, `doctor`, `report`, `vault` (traffic CSV vaults & cron sync) | **Local (`gitlytics`)** | GitHub PAT |
+| `coverage upload` (compact LCOV / Cobertura ≤ 50 KB) | **Local CLI (`gitlytics`)** | `GITLYTICS_API_KEY` |
+| Action coverage upload (`gate` with `coverage-file`) | **GitHub Actions** | Zero-secret OIDC |
 | `dashboard` (local React + FastAPI studio on `127.0.0.1`) | **Local (`gitlytics[dashboard]`)** | User-supplied PAT |
-| `mcp` (offline CSV vault + local SDK over stdio) | **Local (`gitlytics[mcp]`)** | Optional PAT for live calls |
-| **Code Guard** (PR reviewer, blast radius, live traces, Fix PRs / direct commits) | **Cloud** (`dashboard.gitlytics.dev`) | GitHub / Google OAuth |
-| **Security Deep Scan & Delta Scan** (91-CWE SAST, secrets, OSV.dev, OpenSSF gates) | **Cloud** (`dashboard.gitlytics.dev`) | GitHub / Google OAuth |
-| **Triage Inbox** (high-risk PR filter, 1-click assignment, DORA metrics) | **Cloud** (`dashboard.gitlytics.dev`) | GitHub / Google OAuth |
-| **Remote MCP** (12 canonical tools, 5 toolsets, 4 MCP Apps, OAuth 2.1 + PKCE) | **Cloud** (`api.gitlytics.dev/mcp-oauth`) | OAuth 2.1 or `Bearer glt_live_...` |
+| `mcp` (offline CSV vault + local SDK over stdio) | **Local (`gitlytics`)** | Optional PAT for live calls |
+| **Code Guard** | **Cloud** (`dashboard.gitlytics.dev`) | GitHub / Google OAuth |
+| **Security Deep Scan & Delta Scan** | **Cloud** (`dashboard.gitlytics.dev`) | GitHub / Google OAuth |
+| **Triage Inbox** | **Cloud** (`dashboard.gitlytics.dev`) | GitHub / Google OAuth |
+| **Remote MCP** (12 canonical tools, 5 toolsets, 1 unified MCP App with 4 views, OAuth 2.1 + PKCE) | **Cloud** (`api.gitlytics.dev/mcp-oauth`) | OAuth 2.1 or `Bearer glt_live_...` |
 | **50 SVG/PNG Profile Cards, 200 Tech Badges, `used_by.svg`, `openssf.svg`** | **Cloud** (`api.gitlytics.dev`) | Public URLs |
 
 ---
 
 ## 💻 CLI Reference
 
+Live command list: `gitlytics --help`. Version 0.16.0 ships these commands:
+
 | Command | Purpose | Example |
 | :--- | :--- | :--- |
-| `analyze` | Offline Git & AST audit (Tarjan SCC cycles, God Modules, AI Durability, Agent Readiness, CODEOWNERS, DORA) | `gitlytics analyze .` |
-| `audit` | Pure-Git repository audit (supports `--baseline` and `--workspace` rollups) | `gitlytics audit .` |
-| `hook` | Install, remove, or run opt-in local coding-agent hooks (`install`, `remove`, `check`) | `gitlytics hook install` |
-| `test-impact` | Deterministic local test-impact suggestions for staged or changed files | `gitlytics test-impact --staged` |
-| `gate` | Behavioral + architectural PR risk gate with JSON or SARIF 2.1.0 output | `gitlytics gate --base-ref origin/main --mode blocking --sarif-out gitlytics.sarif` |
-| `release-check` | Pre-release readiness & 5-language AST exported-symbol breaking change check | `gitlytics release-check --since-tag v1.0.0 --json` |
-| `coverage upload` | Upload compact LCOV / Cobertura coverage summary (≤ 50 KB) via OIDC | `gitlytics coverage upload coverage.xml --repo owner/repo` |
-| `fetch` | Pull live GitHub traffic and render ASCII tables (filter with `--metrics`) | `gitlytics fetch --token "$GITHUB_TOKEN" --metrics views clones --print-table` |
-| `sync` | Deduplicate and archive daily snapshots to local CSV / JSON (supports `--schedule-cron`) | `gitlytics sync --token "$GITHUB_TOKEN" --data-dir ./data --schedule-cron "0 23 * * *"` |
-| `stars` | Retrieve cumulative stargazer trajectory for any repository | `gitlytics stars owner/repo --token "$GITHUB_TOKEN"` |
-| `report` | Generate consolidated summary reports from local vaults | `gitlytics report --data-dir ./data` |
-| `doctor` | Validate environment, token scopes, coding-agent setup (`--agents --mcp --hooks --offline`), and local vault health | `gitlytics doctor --offline --agents --mcp --hooks` |
-| `init` | Reversible, digest-verified coding-agent MCP setup (`--dry-run`, `--apply`, `--uninstall`) | `gitlytics init --agent cursor --scope project --mode local --dry-run` |
-| `context` | Build a bounded offline context packet (`explain-risk`, `changes`, `hotspots`, `ownership`, `coupling`, `compare`, `summary`) | `gitlytics context --staged --budget 4000 --json` |
-| `workspace` | Register and analyze explicit local repository roots offline (`init`, `list`, `analyze`, `report`) | `gitlytics workspace analyze --days 30 --json` |
-| `vault` | Inspect, back up, restore, import, export, repair, or migrate local CSV vaults (preview by default) | `gitlytics vault status --data-dir ./data --json` |
-| `dashboard` | Serve the local React + FastAPI web studio (`127.0.0.1` by default) or offline `--terminal` view | `gitlytics dashboard --terminal` |
-| `mcp` | Launch the local stdio MCP server or run offline diagnostics (`check`, `list-tools`, `capabilities`, `diagnose`) | `gitlytics mcp check --json` |
-| `setup` | Detect coding agents and configure Gitlytics MCP safely (alias `install-mcp`, supports `--uninstall`) | `gitlytics setup --uninstall` |
+| `gate` | Check local change risk without a token (JSON or SARIF 2.1.0) | `gitlytics gate --base-ref origin/main --mode blocking --sarif-out gitlytics.sarif` |
+| `fetch` | Fetch traffic for one or all repositories | `gitlytics fetch --token "$GITHUB_TOKEN" --metrics views clones --print-table` |
+| `sync` | Append traffic data to a local CSV database | `gitlytics sync --token "$GITHUB_TOKEN" --data-dir ./data --schedule-cron "0 23 * * *"` |
+| `dashboard` | Serve the local React dashboard on `127.0.0.1` or render `--terminal` | `gitlytics dashboard --terminal` |
+| `stars` | Fetch sampled star history for a repo | `gitlytics stars owner/repo --token "$GITHUB_TOKEN"` |
+| `doctor` | Diagnose token scopes, coding-agent setup, and CSV vault health | `gitlytics doctor --offline --agents --mcp --hooks` |
+| `report` | Generate a Markdown or JSON maintainer digest from local CSV archives | `gitlytics report --data-dir ./data` |
+| `analyze` | Analyze a local Git checkout offline (velocity, bus factor, churn hotspots) | `gitlytics analyze .` |
+| `audit` | Run a pure-Git repository audit (agent readiness, CODEOWNERS, architecture) | `gitlytics audit .` |
+| `hook` | Install, remove, or run coding-agent pre-edit risk hooks | `gitlytics hook install` |
+| `test-impact` | Map changed or specified source files to impacted tests | `gitlytics test-impact --staged` |
+| `mcp` | Start the local stdio MCP server or run offline diagnostics | `gitlytics mcp check --json` |
+| `release-check` | Pre-release readiness and Python plus JS/TS exported-symbol diffs | `gitlytics release-check --since-tag v1.0.0 --json` |
+| `coverage` | Parse LCOV or Cobertura and upload a compact ≤ 50 KB summary (`GITLYTICS_API_KEY`) | `gitlytics coverage upload coverage.xml --repo owner/repo` |
+| `setup` | Detect coding agents and configure Gitlytics MCP (alias `install-mcp`) | `gitlytics setup --uninstall` |
+| `init` | Preview and apply reversible, digest-verified coding-agent MCP setup | `gitlytics init --agent cursor --scope project --mode local --dry-run` |
+| `context` | Build a bounded offline context packet for changed or specified files | `gitlytics context --staged --budget 4000 --json` |
+| `explain-risk` | Explain offline risk signals, blockers, and suggested tests | `gitlytics explain-risk --json` |
+| `changes` | Summarize changed files and impacted tests offline | `gitlytics changes --json` |
+| `hotspots` | List high-churn source hotspots offline | `gitlytics hotspots --days 30 --json` |
+| `ownership` | Report bus factor and file ownership distribution offline | `gitlytics ownership --days 30 --json` |
+| `coupling` | Report temporally coupled file pairs offline | `gitlytics coupling --days 30 --json` |
+| `compare` | Compare revisions for release readiness and breaking symbols offline | `gitlytics compare --json` |
+| `summary` | Render a concise offline repository intelligence summary | `gitlytics summary --json` |
+| `workspace` | Register and analyze explicit local repository roots offline | `gitlytics workspace analyze --days 30 --json` |
+| `vault` | Inspect, back up, restore, import, export, repair, or migrate local CSV vaults | `gitlytics vault status --data-dir ./data --json` |
 
 ### Offline Intelligence Modules
 
@@ -167,7 +179,7 @@ Every module under `gitlytics.intelligence` inspects your checked-out `.git` his
 
 ### Reusable PR Risk Gate (`gitlytics-gate`)
 
-Run directly in GitHub Actions without installing a GitHub App or storing extra secrets - supports sticky PR comments, SARIF 2.1.0 Code Scanning uploads, and zero-secret OIDC coverage uploads:
+Run directly in GitHub Actions without installing a GitHub App. The Action supports sticky PR comments, SARIF 2.1.0 Code Scanning uploads, and zero-secret OIDC coverage uploads. Local `gitlytics coverage upload` uses `GITLYTICS_API_KEY` instead of OIDC.
 
 ```yaml
 - uses: ameyachopade/gitlytics/gate@main
@@ -183,9 +195,9 @@ Snapshot and archive repository views, clones, referrers, and stars on a weekly 
 
 👉 **[Deploy `gitlytics-github-traffic-automation`](https://github.com/ameyachopade/gitlytics-github-traffic-automation)**
 
-### Pre-Commit Hook
+### Pre-Commit Hooks
 
-Add the local staged risk gate to `.pre-commit-config.yaml`:
+Add the local hooks to `.pre-commit-config.yaml`:
 
 ```yaml
 repos:
@@ -193,6 +205,9 @@ repos:
     rev: main
     hooks:
       - id: gitlytics-risk-gate
+      - id: gitlytics-gate
+      - id: gitlytics-hook-check
+      - id: gitlytics-pre-push-advisory
 ```
 
 ---
@@ -205,6 +220,7 @@ Embed Gitlytics directly in scripts, notebooks, or internal data pipelines (heav
 import gitlytics
 
 # 1. Fetch traffic as a pandas DataFrame, timeseries dict, or summary
+# DataFrame output requires: pip install "gitlytics[dataframe]"
 df = gitlytics.fetch_traffic(
     token="ghp_your_token",
     return_format="dataframe",  # "dataframe" | "timeseries" | "summary"
@@ -251,14 +267,14 @@ gitlytics.serve_dashboard(
 
 ## 🔌 MCP Server & AI Agents
 
-Connect **Antigravity**, **Claude Code**, **Cursor**, **Windsurf**, **VS Code**, **Codex**, and **OpenCode** via Streamable HTTP (`2025-03-26`) or local stdio.
+Connect **Antigravity**, **Claude Code**, **Cursor**, **Windsurf**, **VS Code**, **Codex**, and **OpenCode** via hosted Streamable HTTP or local stdio. Local MCP newest protocol is `2026-07-28`; default is `2025-06-18`.
 
 ### Hosted Cloud MCP
 
 | Endpoint | Auth Mode | Capabilities |
 | :--- | :--- | :--- |
-| **`https://api.gitlytics.dev/mcp-oauth`** | 1-click OAuth 2.1 + PKCE | All 12 canonical forge-agnostic tools, 5 toolsets, 4 MCP Apps, 4 `gitlytics:*` prompts & 3 repo resource templates |
-| **`https://api.gitlytics.dev/mcp`** | Zero-login public *(or optional `Bearer glt_live_...`)* | 5 public tools immediately; all 12 tools + 4 MCP Apps with a scoped API key from [Integrations](https://dashboard.gitlytics.dev/integrations) |
+| **`https://api.gitlytics.dev/mcp-oauth`** | 1-click OAuth 2.1 + PKCE | 12 canonical tools, 5 toolsets, and 1 unified MCP App with 4 views |
+| **`https://api.gitlytics.dev/mcp`** | Zero-login public *(or optional `Bearer glt_live_...`)* | Public tools immediately; full hosted MCP with a scoped API key from [Integrations](https://dashboard.gitlytics.dev/integrations) |
 
 ```json
 {
@@ -274,16 +290,37 @@ Connect **Antigravity**, **Claude Code**, **Cursor**, **Windsurf**, **VS Code**,
 ### Local Offline Stdio MCP & Agent Skills
 
 ```bash
-# Python stdio MCP (CSV vault queries work offline without a token)
-pip install "gitlytics[mcp]"
+# Python stdio MCP ships in core (CSV vault queries work offline without a token)
+pip install gitlytics
 gitlytics mcp --data-dir ./data
+gitlytics mcp list-tools --json
 
 # Or Node.js zero-dependency companion
 npx -y @gitlytics/cli mcp --mode local --data-dir ./data
 
-# Install the 4 official Vercel Agent Skills globally
+# Install the 7 official Agent Skills globally
 npx skills add ameyachopade/gitlytics-plugin -g
 ```
+
+Local stdio MCP exposes **11 tools** across toolsets `vault`, `git`, and `widgets`:
+
+| Tool | Toolset | Purpose |
+| :--- | :--- | :--- |
+| `local_vault_summary` | `vault` | Summarize the local CSV traffic vault |
+| `local_query_csv_vault` | `vault` | Query local CSV traffic archives offline |
+| `local_fetch_traffic` | `vault` | Fetch live 14-day traffic via the local SDK |
+| `local_sync_archive` | `vault` | Sync a traffic snapshot into the local CSV vault |
+| `local_star_history` | `vault` | Fetch star history via the local SDK |
+| `local_repo_analyze` | `git` | Analyze a local Git repository offline |
+| `local_gate_check` | `git` | Run the local pure-Git change risk gate |
+| `local_release_check` | `git` | Run the local pure-Git release readiness check |
+| `local_repo_audit` | `git` | Run the local pure-Git repository audit |
+| `local_test_impact` | `git` | Map changed files to impacted tests |
+| `local_widget_embed` | `widgets` | Build Gitlytics widget embed markup |
+
+**5 resources:** `gitlytics://local/vault-summary`, `gitlytics://local/files`, `gitlytics://local/policy`, `gitlytics://local/agent-readiness`, `gitlytics://local/codeowners`.
+
+**10 prompts:** `audit_local_vault`, `create_badge_row`, `pre_commit_guard`, `release_readiness_audit`, `understand_repository`, `prepare_commit`, `explain_changes`, `recommend_tests`, `investigate_hotspot`, `prepare_release`.
 
 Full client configs and tool schemas: **[docs.gitlytics.dev/mcp](https://docs.gitlytics.dev/mcp)**
 
@@ -329,11 +366,11 @@ Full client configs and tool schemas: **[docs.gitlytics.dev/mcp](https://docs.gi
 ```
 
 <div align="center">
-  <img src="https://api.gitlytics.dev/api/badge/tech.svg?slug=python&style=icon_label_value&label=Core&value=Python+3.12&color=3776AB" alt="Python" />
-  <img src="https://api.gitlytics.dev/api/badge/tech.svg?slug=fastapi&style=icon_label_value&label=API&value=FastAPI&color=009688" alt="FastAPI" />
-  <img src="https://api.gitlytics.dev/api/badge/tech.svg?slug=react&style=icon_label_value&label=UI&value=React+19&color=61DAFB" alt="React" />
-  <img src="https://api.gitlytics.dev/api/badge/tech.svg?slug=docker&style=icon_label_value&label=DevOps&value=Docker&color=2496ED" alt="Docker" />
-  <img src="https://api.gitlytics.dev/api/badge/tech.svg?slug=githubactions&style=icon_label_value&label=CI&value=Actions&color=2088FF" alt="Actions" />
+  <img src="https://api.gitlytics.dev/api/badge/tech.svg?slug=python&style=icon_label_value&label=Core&value=Python+3.11%2B&theme=gitlytics-dark&variant=clay" alt="Python" />
+  <img src="https://api.gitlytics.dev/api/badge/tech.svg?slug=fastapi&style=icon_label_value&label=API&value=FastAPI&theme=gitlytics-dark&variant=clay" alt="FastAPI" />
+  <img src="https://api.gitlytics.dev/api/badge/tech.svg?slug=react&style=icon_label_value&label=UI&value=React+19&theme=gitlytics-dark&variant=clay" alt="React" />
+  <img src="https://api.gitlytics.dev/api/badge/tech.svg?slug=docker&style=icon_label_value&label=DevOps&value=Docker&theme=gitlytics-dark&variant=clay" alt="Docker" />
+  <img src="https://api.gitlytics.dev/api/badge/tech.svg?slug=githubactions&style=icon_label_value&label=CI&value=Actions&theme=gitlytics-dark&variant=clay" alt="Actions" />
 </div>
 
 <details>
@@ -405,10 +442,10 @@ Full client configs and tool schemas: **[docs.gitlytics.dev/mcp](https://docs.gi
 | :--- | :--- | :--- |
 | **[gitlytics](https://github.com/ameyachopade/gitlytics)** *(this repo)* | Core Python CLI, SDK, offline AST/Git engine, `gitlytics-gate` Action, pre-commit hook & local dashboard | [PyPI](https://pypi.org/project/gitlytics/) |
 | **[gitlytics-npm](https://github.com/ameyachopade/gitlytics-npm)** | Zero-dependency Node.js CLI, JS/TS SDK, dual-mode MCP & local dashboard | [npm (`@gitlytics/cli`)](https://www.npmjs.com/package/@gitlytics/cli) |
-| **[gitlytics-plugin](https://github.com/ameyachopade/gitlytics-plugin)** | Official Antigravity plugin, MCP configs & 4 Vercel Agent Skills | [skills.sh](https://skills.sh/ameyachopade/gitlytics-plugin) |
+| **[gitlytics-plugin](https://github.com/ameyachopade/gitlytics-plugin)** | Official Antigravity plugin, MCP configs & 7 Agent Skills | [skills.sh](https://skills.sh/ameyachopade/gitlytics-plugin) |
 | **[gitlytics-github-traffic-automation](https://github.com/ameyachopade/gitlytics-github-traffic-automation)** | Composite GitHub Action for scheduled CSV traffic backups | [GitHub Action](https://github.com/ameyachopade/gitlytics-github-traffic-automation) |
 | **Gitlytics Portfolio** | Verified developer proof-of-work dossiers across GitHub, 12 coding platforms & PDF export | [portfolio.gitlytics.dev](https://portfolio.gitlytics.dev) |
-| **Gitlytics Cloud Workspace** | Code Guard, Security Deep Scan, Triage Inbox, Alerts (Discord / Email / HMAC Webhooks) & Org Command Center | [dashboard.gitlytics.dev](https://dashboard.gitlytics.dev) |
+| **Gitlytics Cloud Workspace** | Code Guard, Security Deep Scan, Triage Inbox, and hosted workspace | [dashboard.gitlytics.dev](https://dashboard.gitlytics.dev) |
 | **Gitlytics API & MCP** | 50-card / 200-logo SVG engine, `used_by.svg` & `openssf.svg`, Streamable HTTP MCP (`/mcp-oauth`, `/mcp`) | [api.gitlytics.dev](https://api.gitlytics.dev) |
 | **Web, Docs & Blog** | Official Homepage, Documentation Hub, Engineering Blog & Changelog | [gitlytics.dev](https://gitlytics.dev) · [docs](https://docs.gitlytics.dev) · [blog](https://blog.gitlytics.dev) · [changelog](https://gitlytics.dev/changelog) |
 

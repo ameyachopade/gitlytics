@@ -1,0 +1,144 @@
+# Gitlytics
+
+> Offline Git intelligence library, CLI, Python SDK, CSV traffic vault, loopback dashboard, and local stdio MCP server. Version 0.16.0. Python 3.11+.
+
+Gitlytics (`pip install gitlytics`) analyzes a local Git checkout, archives GitHub traffic beyond the 14-day API window, and exposes the same local SDK over stdio MCP. Hosted product docs live at https://docs.gitlytics.dev. This file describes the public Python library only.
+
+- Source: https://github.com/ameyachopade/gitlytics
+- Package: https://pypi.org/project/gitlytics/
+- Docs: https://docs.gitlytics.dev
+- Homepage: https://gitlytics.dev
+
+## Install
+
+Requires Python 3.11 or newer.
+
+```bash
+pip install gitlytics
+pip install "gitlytics[dataframe]"   # pandas DataFrame helpers
+pip install "gitlytics[dashboard]"   # local React + FastAPI studio
+pipx install gitlytics
+uvx gitlytics analyze .
+```
+
+Core runtime dependencies are `requests`, `certifi`, and `croniter`. MCP ships in the core package. The `[mcp]` extra is an empty compatibility marker. DataFrame output (`return_format="dataframe"`, `read_csv_df`) needs `gitlytics[dataframe]`. The local web dashboard needs `gitlytics[dashboard]`.
+
+## CLI
+
+Run `gitlytics --help` for the live command list. Current commands:
+
+- `gate` - local change risk gate (advisory or blocking, JSON or SARIF 2.1.0)
+- `fetch` - pull live GitHub traffic
+- `sync` - append traffic snapshots to the local CSV vault
+- `dashboard` - serve the local React dashboard on loopback, or render `--terminal`
+- `stars` - sampled star history
+- `doctor` - token, agent, MCP, hook, and vault diagnostics
+- `report` - maintainer digest from local CSV archives
+- `analyze` - offline Git analysis (velocity, bus factor, churn)
+- `audit` - pure-Git repository audit
+- `hook` - install, remove, or run coding-agent pre-edit hooks
+- `test-impact` - map changed files to impacted tests
+- `mcp` - local stdio MCP server and offline diagnostics
+- `release-check` - pre-release readiness and Python plus JS/TS exported-symbol diffs
+- `coverage` - parse LCOV or Cobertura and upload a compact summary
+- `setup` (alias `install-mcp`) - detect coding agents and configure MCP
+- `init` - reversible, digest-verified coding-agent MCP setup
+- `context` - bounded offline context packet
+- `explain-risk` - explain offline risk signals
+- `changes` - summarize changed files and impacted tests
+- `hotspots` - high-churn source hotspots
+- `ownership` - bus factor and file ownership
+- `coupling` - temporally coupled file pairs
+- `compare` - revision comparison for release readiness
+- `summary` - concise offline repository summary
+- `workspace` - register and analyze explicit local repository roots
+- `vault` - inspect, back up, restore, import, export, repair, or migrate CSV vaults
+
+Stdout carries tables and success payloads. Stderr carries errors and warnings. Exit codes: `0` success, `1` runtime or upstream error, `2` invalid input.
+
+`gitlytics coverage upload` requires the `GITLYTICS_API_KEY` environment variable. Zero-secret OIDC coverage upload is the GitHub Action path (`ameyachopade/gitlytics/gate@main` with `coverage-file`).
+
+## Local MCP
+
+`gitlytics mcp` starts a zero-dependency stdio server. Newest protocol: `2026-07-28`. Default protocol: `2025-06-18`. Also supported: `2025-03-26`, `2024-11-05`.
+
+Diagnostics: `gitlytics mcp check --json`, `gitlytics mcp list-tools --json`, `gitlytics mcp capabilities --json`.
+
+Toolsets: `vault`, `git`, `widgets` (or `all`). 11 tools:
+
+- vault: `local_vault_summary`, `local_query_csv_vault`, `local_fetch_traffic`, `local_sync_archive`, `local_star_history`
+- git: `local_repo_analyze`, `local_gate_check`, `local_release_check`, `local_repo_audit`, `local_test_impact`
+- widgets: `local_widget_embed`
+
+5 resources:
+
+- `gitlytics://local/vault-summary`
+- `gitlytics://local/files`
+- `gitlytics://local/policy`
+- `gitlytics://local/agent-readiness`
+- `gitlytics://local/codeowners`
+
+10 prompts: `audit_local_vault`, `create_badge_row`, `pre_commit_guard`, `release_readiness_audit`, `understand_repository`, `prepare_commit`, `explain_changes`, `recommend_tests`, `investigate_hotspot`, `prepare_release`.
+
+Tokens are read from `GITLYTICS_TOKEN` or `GITHUB_TOKEN`. Tool schemas never accept raw tokens. CSV vault queries stay inside `--data-dir`.
+
+## Python SDK
+
+```python
+import gitlytics
+
+df = gitlytics.fetch_traffic(token="ghp_...", return_format="dataframe")  # needs gitlytics[dataframe]
+gitlytics.sync(token="ghp_...", data_dir="./data")
+points = gitlytics.fetch_star_history(owner="ameyachopade", repo="gitlytics", token="ghp_...")
+gitlytics.serve_dashboard(host="127.0.0.1", port=8080, data_dir="./data")
+```
+
+Public exports include `fetch_traffic`, `sync`, `fetch_star_history`, `serve_dashboard`, `read_csv_df`, and typed GitHub errors.
+
+## CSV traffic vault
+
+`gitlytics sync` writes daily `traffic_*.csv` archives with 24 metrics (views, clones, stars, referrers, paths, and related snapshots). Vault maintenance: `gitlytics vault status|verify|backup|restore|import|export|repair|migrate`. Local MCP can query the same vault offline.
+
+## Local dashboard
+
+`gitlytics dashboard` binds to `127.0.0.1` by default. Non-loopback binds require `--public-bind` and drop preloaded tokens. Ambient `GITHUB_TOKEN` is never promoted into the HTTP server. See SECURITY.md.
+
+## GitHub Action and hooks
+
+Reusable PR risk gate:
+
+```yaml
+- uses: ameyachopade/gitlytics/gate@main
+  with:
+    mode: advisory
+    upload-sarif: "true"
+    coverage-file: lcov.info
+```
+
+Pre-commit hook IDs from this repository:
+
+- `gitlytics-risk-gate`
+- `gitlytics-gate`
+- `gitlytics-hook-check`
+- `gitlytics-pre-push-advisory`
+
+Scheduled traffic backups: https://github.com/ameyachopade/gitlytics-github-traffic-automation
+
+Agent skills (7): https://github.com/ameyachopade/gitlytics-plugin
+
+## Optional hosted surfaces
+
+These are not part of the pip wheel:
+
+- Workspace: https://dashboard.gitlytics.dev
+- Docs: https://docs.gitlytics.dev
+- Widgets: https://widgets.gitlytics.dev
+- API and hosted MCP: https://api.gitlytics.dev
+- Portfolio: https://portfolio.gitlytics.dev
+- Blog: https://blog.gitlytics.dev
+
+## Optional
+
+- [README](https://github.com/ameyachopade/gitlytics/blob/main/README.md): install, CLI, SDK, vault schema
+- [SECURITY.md](https://github.com/ameyachopade/gitlytics/blob/main/SECURITY.md): loopback defaults and disclosure
+- [CONTRIBUTING.md](https://github.com/ameyachopade/gitlytics/blob/main/CONTRIBUTING.md): local setup and tests
