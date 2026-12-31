@@ -1008,6 +1008,14 @@ class LocalMcpServer:
                         local_release_check(
                             path=arguments.get("path") or ".",
                             since_tag=arguments.get("since_tag"),
+                            base=arguments.get("base"),
+                            head=arguments.get("head") or "HEAD",
+                            expected_head_sha=arguments.get("expected_head_sha"),
+                            current_version=arguments.get("current_version"),
+                            suggest_version=bool(arguments.get("suggest_version", False)),
+                            channel=arguments.get("channel"),
+                            changelog_template=arguments.get("changelog_template"),
+                            exclusions=arguments.get("exclusions"),
                             allowed_root=self._get_allowed_root(),
                         )
                     )

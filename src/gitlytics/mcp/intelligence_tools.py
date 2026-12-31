@@ -291,6 +291,15 @@ def local_release_check(
     *,
     path: str = ".",
     since_tag: Optional[str] = None,
+    base: Optional[str] = None,
+    head: str = "HEAD",
+    expected_base_sha: Optional[str] = None,
+    expected_head_sha: Optional[str] = None,
+    current_version: Optional[str] = None,
+    suggest_version: bool = False,
+    channel: Optional[str] = None,
+    changelog_template: Optional[str] = None,
+    exclusions: Optional[Sequence[str]] = None,
     allowed_root: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Run read-only pure-Git release readiness and breaking-symbol check within allowed_root."""
@@ -300,14 +309,44 @@ def local_release_check(
     from gitlytics.intelligence.release_readiness import run_local_release_check
 
     result = run_local_release_check(
-        repo_path=repo_root,
+        repo_root,
         since_tag=since_tag,
+        base=base,
+        head=head,
+        expected_base_sha=expected_base_sha,
+        expected_head_sha=expected_head_sha,
     )
+    if suggest_version or changelog_template:
+        from gitlytics.intelligence.release_notes import (
+            build_change_entries,
+            build_release_notes,
+            suggest_version as compute_version_suggestion,
+        )
+
+        changes = build_change_entries(result)
+        suggested_ver: Optional[str] = None
+        if suggest_version:
+            version_info = compute_version_suggestion(
+                current_version,
+                changes,
+                channel=channel,
+            )
+            result["version_suggestion"] = version_info
+            suggested_ver = version_info.get("version")
+        if changelog_template:
+            result["changelog_template"] = changelog_template
+            result["changelog"] = build_release_notes(
+                changes,
+                template=changelog_template,
+                exclusions=exclusions,
+                coverage=result.get("coverage"),
+                version=suggested_ver,
+            )
     return {
         **result,
         "meta": {
             "source": "local_release_check",
-            "truncated": False,
+            "truncated": bool((result.get("coverage") or {}).get("truncated", False)),
         },
     }
 

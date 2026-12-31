@@ -24,7 +24,55 @@ from ._git_runner import read_blobs_size_bounded, run_git_bytes, validate_git_re
 _GIT_TIMEOUT_SECONDS = 25
 _MAX_SOURCE_BYTES = 512 * 1024
 _MAX_DIFF_FILES = 2000
+_MAX_LOG_COMMITS = 500
 _SYMBOL_EXTS = frozenset({".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
+_UNSUPPORTED_CODE_EXTS = frozenset(
+    {
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".kts",
+        ".swift",
+        ".cs",
+        ".fs",
+        ".rb",
+        ".php",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hh",
+        ".hpp",
+        ".scala",
+        ".ex",
+        ".exs",
+        ".dart",
+        ".lua",
+        ".zig",
+        ".vue",
+        ".svelte",
+        ".proto",
+        ".graphql",
+        ".gql",
+        ".sql",
+    }
+)
+_GENERATED_HEADER_RE = re.compile(
+    r"(?:@generated|code\s+generated|auto[- ]generated|do\s+not\s+edit)",
+    re.IGNORECASE,
+)
+_GENERATED_SUFFIXES = (
+    ".min.js",
+    ".min.mjs",
+    ".min.cjs",
+    ".bundle.js",
+    "_pb2.py",
+    "_pb2_grpc.py",
+)
+_GENERATED_DIR_SEGMENTS = ("/generated/", "/dist/", "/build/")
+_HEX_PREFIX_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
 
 _JS_EXPORT_FUNC_RE = re.compile(
     r"^[ \t]*export[ \t]+(?:default[ \t]+)?(?:async[ \t]+)?function[ \t]*\*?[ \t]*"
@@ -133,11 +181,11 @@ def _extract_python_all(tree: ast.Module) -> Optional[set[str]]:
     return None
 
 
-def _extract_python_symbols(source: str) -> list[dict[str, str]]:
+def _extract_python_symbols_checked(source: str) -> tuple[list[dict[str, str]], bool]:
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
-        return []
+        return [], False
 
     explicit_all = _extract_python_all(tree)
     symbols: list[dict[str, str]] = []
@@ -194,6 +242,11 @@ def _extract_python_symbols(source: str) -> list[dict[str, str]]:
             )
 
     symbols.sort(key=lambda item: (item["name"], item["kind"]))
+    return symbols, True
+
+
+def _extract_python_symbols(source: str) -> list[dict[str, str]]:
+    symbols, _ok = _extract_python_symbols_checked(source)
     return symbols
 
 
@@ -290,16 +343,27 @@ def _extract_js_ts_symbols(source: str) -> list[dict[str, str]]:
     return symbols
 
 
-def extract_exported_symbols(rel_path: str, source: str) -> list[dict[str, str]]:
-    """Extract public exported symbols from a Python or JS/TS source file."""
-    if not source or len(source.encode("utf-8", errors="ignore")) > _MAX_SOURCE_BYTES:
-        return []
+def _extract_exported_symbols_checked(
+    rel_path: str, source: str
+) -> tuple[list[dict[str, str]], Optional[str]]:
+    """Extract public symbols and report an error reason if oversized or unparseable."""
+    if not source:
+        return [], None
+    if len(source.encode("utf-8", errors="ignore")) > _MAX_SOURCE_BYTES:
+        return [], "oversized_file"
     ext = posixpath.splitext(_normalize_path(rel_path))[1].lower()
     if ext == ".py":
-        return _extract_python_symbols(source)
+        symbols, parse_ok = _extract_python_symbols_checked(source)
+        return symbols, (None if parse_ok else "symbol_parse_incomplete")
     if ext in _SYMBOL_EXTS:
-        return _extract_js_ts_symbols(source)
-    return []
+        return _extract_js_ts_symbols(source), None
+    return [], None
+
+
+def extract_exported_symbols(rel_path: str, source: str) -> list[dict[str, str]]:
+    """Extract public exported symbols from a Python or JS/TS source file."""
+    symbols, _error_reason = _extract_exported_symbols_checked(rel_path, source)
+    return symbols
 
 
 def diff_exported_symbols(
@@ -491,6 +555,7 @@ def evaluate_release_readiness(
     actual_window: Optional[str] = None,
     extra_missing_sources: Sequence[str] = (),
     source: str = "release_readiness",
+    coverage: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Compute a deterministic 0-100 release readiness score, verdict, and evidence."""
     ci_raw = (head_ci_status or "unknown").strip().lower()
@@ -606,6 +671,30 @@ def evaluate_release_readiness(
             }
         )
 
+    # Normalize coverage before scoring so partial evidence can never pass as verified-ready.
+    if coverage is not None:
+        coverage_payload = dict(coverage)
+    else:
+        cov_reasons: list[str] = []
+        if "baseline_tag" in missing_sources:
+            cov_reasons.append("no_baseline")
+        coverage_payload = {
+            "status": "partial" if cov_reasons else "complete",
+            "reasons": cov_reasons,
+            "is_shallow": False,
+            "truncated": False,
+            "unsupported_files": [],
+            "unsupported_languages": [],
+            "renamed_files_count": 0,
+        }
+    partial_reasons = [
+        str(r).strip() for r in (coverage_payload.get("reasons") or ()) if str(r).strip()
+    ]
+    coverage_is_partial = str(coverage_payload.get("status") or "").strip().lower() == "partial"
+    symbol_incomplete_reasons = [
+        r for r in partial_reasons if r in ("symbol_parse_incomplete", "oversized_file")
+    ]
+
     # 3. Exported symbol breaking changes
     if not breaking_symbols_checked:
         score -= 5
@@ -622,6 +711,11 @@ def evaluate_release_readiness(
     elif breaking_list:
         score -= min(25, len(breaking_list) * 10)
         caution_reasons.append(f"{len(breaking_list)} exported symbol breaking change(s)")
+        caveat_suffix = (
+            f" Note: some files could not be parsed ({', '.join(symbol_incomplete_reasons)})."
+            if symbol_incomplete_reasons
+            else ""
+        )
         checks.append(
             {
                 "id": "breaking_symbols",
@@ -630,7 +724,20 @@ def evaluate_release_readiness(
                 "blocking": False,
                 "detail": (
                     f"Detected {len(breaking_list)} removed or signature-changed public symbol(s); "
-                    "verify SemVer major bump and migration notes."
+                    f"verify SemVer major bump and migration notes.{caveat_suffix}"
+                ),
+            }
+        )
+    elif symbol_incomplete_reasons:
+        checks.append(
+            {
+                "id": "breaking_symbols",
+                "label": "Public API Compatibility",
+                "status": "unknown",
+                "blocking": False,
+                "detail": (
+                    "Public API compatibility could not be verified completely "
+                    f"({', '.join(symbol_incomplete_reasons)})."
                 ),
             }
         )
@@ -776,14 +883,26 @@ def evaluate_release_readiness(
         )
 
     required_missing = [item for item in _REQUIRED_EVIDENCE_SOURCES if item in missing_sources]
+    required_ids = set(_REQUIRED_EVIDENCE_SOURCES)
+    for chk in checks:
+        cid = str(chk.get("id") or "")
+        is_req = cid in required_ids
+        chk["required"] = is_req
+        if str(chk.get("status") or "") == "unknown":
+            chk["tier"] = "unavailable"
+        elif is_req:
+            chk["tier"] = "required"
+        else:
+            chk["tier"] = "advisory"
+
     window_mismatch = False
     if requested_window is not None and actual_window is not None and requested_window != actual_window:
-        # An implicit "latest_tag..HEAD" request matches any accurately resolved "<tag>..HEAD" window.
-        latest_tag_resolved = (
-            requested_window == "latest_tag..HEAD"
-            and actual_window.endswith("..HEAD")
-            and actual_window != "history..HEAD"
-        )
+        # An implicit "latest_tag..<head>" request matches any resolved "<tag>..<head>" window.
+        latest_tag_resolved = False
+        if requested_window.startswith("latest_tag..") and ".." in actual_window:
+            req_head = requested_window.split("..", 1)[1]
+            act_base, act_head = actual_window.split("..", 1)
+            latest_tag_resolved = act_head == req_head and act_base != "history"
         window_mismatch = not latest_tag_resolved
 
     # Missing required evidence or a mismatched evaluation window must never
@@ -801,11 +920,21 @@ def evaluate_release_readiness(
         score = min(score, 79)
         if not hold_reasons:
             score = max(score, 50)
+    if coverage_is_partial:
+        cov_suffix = f" ({', '.join(partial_reasons)})" if partial_reasons else ""
+        caution_reasons.append(f"partial coverage{cov_suffix}")
+        score = min(score, 79)
 
     score = max(0, min(100, int(score)))
 
+    live_checks_missing = all(
+        src in missing_sources for src in ("head_ci", "critical_cves", "unreviewed_hotspots")
+    )
+
     if hold_reasons or score < 50:
         verdict = "hold"
+    elif "baseline_tag" in missing_sources or (live_checks_missing and not breaking_list):
+        verdict = "insufficient_evidence"
     elif caution_reasons or score < 80:
         verdict = "caution"
     else:
@@ -815,7 +944,7 @@ def evaluate_release_readiness(
         evidence_state = "stale"
     elif len(required_missing) == len(_REQUIRED_EVIDENCE_SOURCES):
         evidence_state = "unavailable"
-    elif missing_sources:
+    elif missing_sources or coverage_is_partial:
         evidence_state = "partial"
     else:
         evidence_state = "verified"
@@ -824,6 +953,7 @@ def evaluate_release_readiness(
         verdict == "ready"
         and not required_missing
         and not window_mismatch
+        and not coverage_is_partial
         and evidence_state == "verified"
     )
 
@@ -849,6 +979,10 @@ def evaluate_release_readiness(
 
     if verdict == "hold":
         summary = "Release should be held: " + "; ".join(hold_reasons or ["readiness score below 50"]) + "."
+    elif verdict == "insufficient_evidence":
+        summary = "Release has insufficient evidence: " + "; ".join(
+            caution_reasons or ["missing baseline or required evidence"]
+        ) + "."
     elif verdict == "caution":
         summary = "Release requires caution: " + "; ".join(caution_reasons or ["readiness score below 80"]) + "."
     else:
@@ -856,6 +990,7 @@ def evaluate_release_readiness(
 
     return {
         "score": score,
+        "status": verdict,
         "verdict": verdict,
         "summary": summary,
         "head_ci_status": ci_norm,
@@ -867,6 +1002,7 @@ def evaluate_release_readiness(
         "missing_sources": list(missing_sources),
         "requested_window": requested_window,
         "actual_window": actual_window,
+        "coverage": coverage_payload,
         "evidence": evidence,
     }
 
@@ -909,57 +1045,184 @@ def _read_blobs_for_paths(
     )
 
 
+def _is_generated_source(path: str, source: Optional[str]) -> bool:
+    norm = _normalize_path(path).lower()
+    if norm.endswith(_GENERATED_SUFFIXES):
+        return True
+    if ".generated." in posixpath.basename(norm):
+        return True
+    padded = f"/{norm}/"
+    if any(seg in padded for seg in _GENERATED_DIR_SEGMENTS):
+        return True
+    if source:
+        head_chunk = source[:512]
+        if _GENERATED_HEADER_RE.search(head_chunk):
+            return True
+    return False
+
+
+def _resolve_commit_sha(repo_root: Path, ref: str, *, label: str) -> tuple[str, str]:
+    clean_ref = _validate_ref(ref)
+    proc = _run_git_bytes(
+        repo_root,
+        ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{clean_ref}^{{commit}}"],
+        check=False,
+    )
+    sha = proc.stdout.decode("ascii", errors="replace").strip()
+    if proc.returncode != 0 or not sha:
+        raise ValueError(f"Could not resolve {label} {ref!r}.")
+    return clean_ref, sha
+
+
+def _parse_name_status_z_details(
+    raw: bytes,
+) -> tuple[list[str], dict[str, str], list[dict[str, str]], dict[str, str]]:
+    """Parse `git diff --name-status -z -M` into paths, rename map, records, and status codes."""
+    if not raw:
+        return [], {}, [], {}
+    tokens = [chunk.decode("utf-8", errors="replace") for chunk in raw.split(b"\x00")]
+    changed_files: list[str] = []
+    rename_map: dict[str, str] = {}
+    renamed_files: list[dict[str, str]] = []
+    status_map: dict[str, str] = {}
+    idx = 0
+    count = len(tokens)
+    while idx < count:
+        status = tokens[idx]
+        if not status:
+            idx += 1
+            continue
+        if status.startswith(("R", "C")) and idx + 2 < count:
+            old_path = _normalize_path(tokens[idx + 1])
+            new_path = _normalize_path(tokens[idx + 2])
+            idx += 3
+            if new_path:
+                changed_files.append(new_path)
+                status_map[new_path] = status[0]
+            if status.startswith("R") and old_path and new_path:
+                rename_map[new_path] = old_path
+                renamed_files.append({"from": old_path, "to": new_path, "status": status})
+        elif idx + 1 < count:
+            path = _normalize_path(tokens[idx + 1])
+            idx += 2
+            if path:
+                changed_files.append(path)
+                status_map[path] = status[0]
+        else:
+            break
+    return changed_files, rename_map, renamed_files, status_map
+
+
+def _parse_name_status_z(raw: bytes) -> tuple[list[str], dict[str, str], list[dict[str, str]]]:
+    """Parse `git diff --name-status -z -M` into paths, rename map, and rename records."""
+    changed_files, rename_map, renamed_files, _status_map = _parse_name_status_z_details(raw)
+    return changed_files, rename_map, renamed_files
+
+
+def _expected_sha_mismatch(repo_root: Path, expected_sha: str, actual_sha: str) -> tuple[str, bool]:
+    clean_expected = _validate_ref(expected_sha)
+    if not actual_sha:
+        return clean_expected, True
+    if _HEX_PREFIX_RE.match(clean_expected):
+        expected_lower = clean_expected.lower()
+        actual_lower = actual_sha.lower()
+        if len(expected_lower) == len(actual_lower):
+            return clean_expected, expected_lower != actual_lower
+        return clean_expected, not actual_lower.startswith(expected_lower)
+    proc = _run_git_bytes(
+        repo_root,
+        ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{clean_expected}^{{commit}}"],
+        check=False,
+    )
+    resolved = proc.stdout.decode("ascii", errors="replace").strip()
+    if proc.returncode != 0 or not resolved:
+        return clean_expected, True
+    return clean_expected, resolved.lower() != actual_sha.lower()
+
+
+def _expected_head_mismatch(repo_root: Path, expected_head_sha: str, actual_head_sha: str) -> tuple[str, bool]:
+    return _expected_sha_mismatch(repo_root, expected_head_sha, actual_head_sha)
+
+
 def run_local_release_check(
     repo_path: str | Path = ".",
     *,
     since_tag: Optional[str] = None,
+    base: Optional[str] = None,
+    head: str = "HEAD",
+    expected_base_sha: Optional[str] = None,
+    expected_head_sha: Optional[str] = None,
 ) -> dict[str, Any]:
     """Run offline pre-release readiness check on a local Git checkout."""
+    if since_tag and base:
+        raise ValueError("Cannot specify both 'since_tag' and 'base'.")
+
     base_dir = Path(repo_path).expanduser().resolve()
     root_proc = _run_git_bytes(base_dir, ["rev-parse", "--show-toplevel"])
     repo_root = Path(root_proc.stdout.decode("utf-8", errors="replace").strip()).resolve()
 
-    head_proc = _run_git_bytes(repo_root, ["rev-parse", "--verify", "HEAD^{commit}"])
-    head_sha = head_proc.stdout.decode("ascii", errors="replace").strip()
+    checkout_proc = _run_git_bytes(repo_root, ["rev-parse", "--verify", "HEAD^{commit}"])
+    checkout_head_sha = checkout_proc.stdout.decode("ascii", errors="replace").strip()
+
+    head_ref, head_sha = _resolve_commit_sha(repo_root, head or "HEAD", label="head ref")
 
     resolved_tag: Optional[str] = None
+    base_ref: Optional[str] = None
     base_sha: Optional[str] = None
-    if since_tag:
-        clean_tag = _validate_ref(since_tag)
-        tag_proc = _run_git_bytes(
+    explicit_base_ref = since_tag or base
+    if explicit_base_ref:
+        clean_base, base_sha = _resolve_commit_sha(
             repo_root,
-            ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{clean_tag}^{{commit}}"],
-            check=False,
+            explicit_base_ref,
+            label="tag or ref",
         )
-        if tag_proc.returncode != 0 or not tag_proc.stdout.strip():
-            raise ValueError(f"Could not resolve tag or ref {since_tag!r}.")
-        resolved_tag = clean_tag
-        base_sha = tag_proc.stdout.decode("ascii", errors="replace").strip()
+        base_ref = clean_base
+        if since_tag:
+            resolved_tag = clean_base
     else:
         desc_proc = _run_git_bytes(
             repo_root,
-            ["describe", "--tags", "--abbrev=0", "HEAD"],
+            ["describe", "--tags", "--abbrev=0", head_sha],
             check=False,
         )
         if desc_proc.returncode == 0 and desc_proc.stdout.strip():
-            resolved_tag = desc_proc.stdout.decode("utf-8", errors="replace").strip()
+            auto_tag = desc_proc.stdout.decode("utf-8", errors="replace").strip()
             tag_proc = _run_git_bytes(
                 repo_root,
-                ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{resolved_tag}^{{commit}}"],
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{auto_tag}^{{commit}}"],
                 check=False,
             )
             if tag_proc.returncode == 0 and tag_proc.stdout.strip():
+                resolved_tag = auto_tag
+                base_ref = auto_tag
                 base_sha = tag_proc.stdout.decode("ascii", errors="replace").strip()
+
+    shallow_proc = _run_git_bytes(repo_root, ["rev-parse", "--is-shallow-repository"], check=False)
+    is_shallow = shallow_proc.returncode == 0 and shallow_proc.stdout.decode("ascii", errors="replace").strip() == "true"
+
+    coverage_reasons: list[str] = []
+    if is_shallow:
+        coverage_reasons.append("shallow_history")
 
     rev_range = f"{base_sha}..{head_sha}" if base_sha else head_sha
     log_proc = _run_git_bytes(
         repo_root,
-        ["log", rev_range, "--format=%H%x1f%s%x1f%aI", "-n", "500"],
+        ["log", rev_range, "--format=%H%x1f%s%x1f%aI", "-n", str(_MAX_LOG_COMMITS + 1)],
         check=False,
     )
     commits_since_tag: list[dict[str, str]] = []
-    if log_proc.returncode == 0 and log_proc.stdout:
-        for line in log_proc.stdout.decode("utf-8", errors="replace").splitlines():
+    truncated = False
+    if log_proc.returncode != 0:
+        if "git_log_failed" not in coverage_reasons:
+            coverage_reasons.append("git_log_failed")
+    elif log_proc.stdout:
+        lines = log_proc.stdout.decode("utf-8", errors="replace").splitlines()
+        if len(lines) > _MAX_LOG_COMMITS:
+            truncated = True
+            if "truncated_history" not in coverage_reasons:
+                coverage_reasons.append("truncated_history")
+            lines = lines[:_MAX_LOG_COMMITS]
+        for line in lines:
             parts = line.split("\x1f")
             if len(parts) >= 2 and parts[0].strip():
                 commits_since_tag.append(
@@ -971,36 +1234,106 @@ def run_local_release_check(
                 )
 
     changed_files: list[str] = []
+    renamed_files: list[dict[str, str]] = []
+    unsupported_files: list[str] = []
+    unsupported_langs: set[str] = set()
+    unverified_symbol_files: list[dict[str, str]] = []
     breaking_symbols: list[dict[str, Any]] = []
     if base_sha:
+        # Use -M25% so heavily edited renames still pair instead of appearing as deleted exports.
         diff_proc = _run_git_bytes(
             repo_root,
-            ["-c", "core.quotepath=false", "diff", "--name-only", "-z", base_sha, head_sha, "--"],
+            ["-c", "core.quotepath=false", "diff", "--name-status", "-z", "-M25%", base_sha, head_sha, "--"],
             check=False,
         )
-        if diff_proc.returncode == 0 and diff_proc.stdout:
-            for chunk in diff_proc.stdout.split(b"\x00"):
-                if not chunk:
-                    continue
-                norm = _normalize_path(chunk.decode("utf-8", errors="replace"))
-                if norm:
-                    changed_files.append(norm)
+        rename_map: dict[str, str] = {}
+        status_map: dict[str, str] = {}
+        if diff_proc.returncode != 0:
+            if "git_diff_failed" not in coverage_reasons:
+                coverage_reasons.append("git_diff_failed")
+        elif diff_proc.stdout:
+            changed_files, rename_map, renamed_files, status_map = _parse_name_status_z_details(
+                diff_proc.stdout
+            )
+            if len(changed_files) > _MAX_DIFF_FILES:
+                truncated = True
+                if "truncated_diff" not in coverage_reasons:
+                    coverage_reasons.append("truncated_diff")
+                changed_files = changed_files[:_MAX_DIFF_FILES]
 
         symbol_paths = [
             p for p in changed_files if posixpath.splitext(p)[1].lower() in _SYMBOL_EXTS
         ]
+        for path in changed_files:
+            ext = posixpath.splitext(path)[1].lower()
+            if ext in _UNSUPPORTED_CODE_EXTS:
+                unsupported_files.append(path)
+                unsupported_langs.add(ext.lstrip("."))
+        if unsupported_files and "unsupported_language" not in coverage_reasons:
+            coverage_reasons.append("unsupported_language")
+
         if symbol_paths:
-            base_blobs = _read_blobs_for_paths(repo_root, base_sha, symbol_paths)
+            base_query_paths = sorted({rename_map.get(path, path) for path in symbol_paths})
+            base_blobs = _read_blobs_for_paths(repo_root, base_sha, base_query_paths)
             head_blobs = _read_blobs_for_paths(repo_root, head_sha, symbol_paths)
-            base_syms = {
-                path: extract_exported_symbols(path, src)
-                for path, src in base_blobs.items()
-            }
-            head_syms = {
-                path: extract_exported_symbols(path, src)
-                for path, src in head_blobs.items()
-            }
+            base_syms: dict[str, list[dict[str, str]]] = {}
+            head_syms: dict[str, list[dict[str, str]]] = {}
+            for path in symbol_paths:
+                file_status = status_map.get(path, "M")
+                old_path = rename_map.get(path, path)
+                base_src = base_blobs.get(old_path)
+                head_src = head_blobs.get(path)
+                # Avoid false breaking claims on generated bundles or codegen artifacts.
+                if _is_generated_source(old_path, base_src) or _is_generated_source(path, head_src):
+                    continue
+                # A missing blob on a non-deleted path means it was skipped (e.g. >512 KB).
+                if file_status != "D" and head_src is None:
+                    if "oversized_file" not in coverage_reasons:
+                        coverage_reasons.append("oversized_file")
+                    unverified_symbol_files.append(
+                        {"file": path, "reason": "oversized_file", "side": "head", "status": "unavailable"}
+                    )
+                    continue
+                if file_status != "A" and base_src is None:
+                    if "oversized_file" not in coverage_reasons:
+                        coverage_reasons.append("oversized_file")
+                    unverified_symbol_files.append(
+                        {"file": old_path, "reason": "oversized_file", "side": "base", "status": "unavailable"}
+                    )
+                    continue
+                base_err: Optional[str] = None
+                head_err: Optional[str] = None
+                b_syms: list[dict[str, str]] = []
+                h_syms: list[dict[str, str]] = []
+                if base_src is not None:
+                    b_syms, base_err = _extract_exported_symbols_checked(old_path, base_src)
+                if head_src is not None:
+                    h_syms, head_err = _extract_exported_symbols_checked(path, head_src)
+                if base_err is not None:
+                    if base_err not in coverage_reasons:
+                        coverage_reasons.append(base_err)
+                    unverified_symbol_files.append(
+                        {"file": old_path, "reason": base_err, "side": "base", "status": "unavailable"}
+                    )
+                    continue
+                if head_err is not None:
+                    if head_err not in coverage_reasons:
+                        coverage_reasons.append(head_err)
+                    unverified_symbol_files.append(
+                        {"file": path, "reason": head_err, "side": "head", "status": "unavailable"}
+                    )
+                    continue
+                if base_src is not None:
+                    base_syms[path] = b_syms
+                if head_src is not None:
+                    head_syms[path] = h_syms
             breaking_symbols = diff_exported_symbols(base_syms, head_syms)
+            for finding in breaking_symbols:
+                prev = rename_map.get(str(finding.get("file") or ""))
+                if prev:
+                    finding["previous_file"] = prev
+    else:
+        coverage_reasons.append("no_baseline")
 
     # Identify changed files that overlap repository churn hotspots.
     touched_hotspots: list[dict[str, Any]] = []
@@ -1023,12 +1356,26 @@ def run_local_release_check(
     if not base_sha:
         extra_missing.append("baseline_tag")
 
-    requested_window = (
-        f"{clean_tag}..HEAD"
-        if since_tag
-        else ("latest_tag..HEAD" if resolved_tag else "history..HEAD")
-    )
-    actual_window = f"{resolved_tag}..HEAD" if resolved_tag else "history..HEAD"
+    if explicit_base_ref:
+        requested_window = f"{base_ref}..{head_ref}"
+        actual_window = f"{base_ref}..{head_ref}"
+    elif base_ref:
+        requested_window = f"latest_tag..{head_ref}"
+        actual_window = f"{base_ref}..{head_ref}"
+    else:
+        requested_window = f"history..{head_ref}"
+        actual_window = f"history..{head_ref}"
+
+    coverage_payload: dict[str, Any] = {
+        "status": "partial" if coverage_reasons else "complete",
+        "reasons": coverage_reasons,
+        "is_shallow": is_shallow,
+        "truncated": truncated,
+        "unsupported_files": unsupported_files[:50],
+        "unsupported_languages": sorted(unsupported_langs),
+        "renamed_files_count": len(renamed_files),
+        "unverified_symbol_files": unverified_symbol_files[:50],
+    }
 
     # Offline pure-Git execution cannot observe live CI, CVE feeds, or PR reviews;
     # pass None for unmeasured checks so missing evidence can never look verified-ready.
@@ -1037,17 +1384,77 @@ def run_local_release_check(
         open_critical_cves=None,
         unreviewed_hotspot_prs=None,
         breaking_symbols=breaking_symbols,
-        breaking_symbols_checked=bool(base_sha),
+        breaking_symbols_checked=bool(base_sha) and ("git_diff_failed" not in coverage_reasons),
         commits_since_tag=commits_since_tag,
         requested_window=requested_window,
         actual_window=actual_window,
         extra_missing_sources=extra_missing,
         source="local_git",
+        coverage=coverage_payload,
     )
+
+    outdated_details: list[str] = []
+    if expected_base_sha:
+        clean_expected_base, base_is_outdated = _expected_sha_mismatch(
+            repo_root, expected_base_sha, base_sha or ""
+        )
+        result["expected_base_sha"] = clean_expected_base
+        if not base_sha:
+            outdated_details.append(
+                f"Base ref is missing; expected revision {clean_expected_base[:12]}."
+            )
+        elif base_is_outdated:
+            outdated_details.append(
+                f"Resolved base {base_sha[:12]} differs from expected revision {clean_expected_base[:12]}."
+            )
+    if expected_head_sha:
+        clean_expected_head, head_is_outdated = _expected_sha_mismatch(
+            repo_root, expected_head_sha, head_sha
+        )
+        result["expected_head_sha"] = clean_expected_head
+        if head_is_outdated:
+            outdated_details.append(
+                f"Resolved head {head_sha[:12]} differs from expected revision {clean_expected_head[:12]}."
+            )
+    if outdated_details:
+        detail_msg = " ".join(outdated_details)
+        result["status"] = "outdated"
+        result["verdict"] = "outdated"
+        result["outdated"] = True
+        result["evidence"]["state"] = "stale"
+        result["evidence"]["verified_ready"] = False
+        result["evidence"]["outdated"] = True
+        result["checks"].insert(
+            0,
+            {
+                "id": "candidate_revision",
+                "label": "Candidate Revision",
+                "status": "fail",
+                "blocking": True,
+                "required": True,
+                "tier": "required",
+                "detail": detail_msg,
+            },
+        )
+        result["summary"] = f"Release check is outdated: {detail_msg}"
+        result["release_notes_markdown"] = _render_release_notes_markdown(
+            score=result["score"],
+            verdict="outdated",
+            breaking_symbols=result["breaking_symbols"],
+            commits_since_tag=commits_since_tag,
+            checks=result["checks"],
+        )
+
     result["since_tag"] = resolved_tag
+    result["base_ref"] = base_ref
     result["base_sha"] = base_sha
+    result["head_ref"] = head_ref
     result["head_sha"] = head_sha
+    result["checkout_head_sha"] = checkout_head_sha
     result["changed_files_count"] = len(changed_files)
+    result["renamed_files"] = renamed_files[:50]
+    result["unsupported_files"] = unsupported_files[:50]
+    result["commits_since_tag"] = commits_since_tag
     result["touched_hotspots"] = touched_hotspots[:10]
     return result
 

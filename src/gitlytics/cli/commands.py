@@ -458,21 +458,97 @@ def _cmd_release_check(args) -> None:
 
     from gitlytics.intelligence.release_readiness import run_local_release_check
 
+    since_tag = getattr(args, "since_tag", None)
+    base_ref = getattr(args, "base", None)
+    if since_tag and base_ref:
+        _err("Release check error: --since-tag and --base cannot be used together.")
+        sys.exit(2)
+
     try:
         result = run_local_release_check(
             repo_path=getattr(args, "path", ".") or ".",
-            since_tag=getattr(args, "since_tag", None),
+            since_tag=since_tag,
+            base=base_ref,
+            head=getattr(args, "head", "HEAD") or "HEAD",
+            expected_head_sha=getattr(args, "expected_head_sha", None),
         )
+        want_version = bool(getattr(args, "suggest_version", False))
+        changelog_fmt = getattr(args, "changelog", None)
+        if want_version or changelog_fmt:
+            from gitlytics.intelligence.release_notes import (
+                build_change_entries,
+                build_release_notes,
+                build_release_notes_json,
+                suggest_version,
+            )
+
+            changes = build_change_entries(result)
+            suggested_ver: str | None = None
+            if want_version:
+                version_info = suggest_version(
+                    getattr(args, "current_version", None),
+                    changes,
+                    channel=getattr(args, "channel", None),
+                )
+                result["version_suggestion"] = version_info
+                suggested_ver = version_info.get("version")
+            if changelog_fmt:
+                template = getattr(args, "template", "github") or "github"
+                result["changelog_template"] = template
+                if changelog_fmt == "json":
+                    result["changelog"] = build_release_notes_json(
+                        changes,
+                        template=template,
+                        coverage=result.get("coverage"),
+                        version=suggested_ver,
+                    )
+                else:
+                    result["changelog"] = build_release_notes(
+                        changes,
+                        template=template,
+                        coverage=result.get("coverage"),
+                        version=suggested_ver,
+                    )
     except (ValueError, RuntimeError, OSError) as exc:
         _err(f"Release check error: {exc}")
         sys.exit(2)
 
-    if getattr(args, "as_json", False):
+    if getattr(args, "as_json", False) or changelog_fmt == "json":
         print(json.dumps(result, indent=2))
     else:
-        print(result["release_notes_markdown"], end="")
+        evidence = result.get("evidence") or {}
+        coverage = result.get("coverage") or {}
+        if (
+            result.get("verdict") in ("insufficient_evidence", "outdated")
+            or coverage.get("status") == "partial"
+            or evidence.get("state") in ("partial", "unavailable", "stale")
+        ):
+            reasons = list(coverage.get("reasons") or ())
+            missing = list(evidence.get("required_missing") or result.get("missing_sources") or ())
+            detail_parts = []
+            if reasons:
+                detail_parts.append(f"coverage={', '.join(reasons)}")
+            if missing:
+                detail_parts.append(f"missing={', '.join(missing)}")
+            suffix = f" ({'; '.join(detail_parts)})" if detail_parts else ""
+            print(f"Limited evidence: {result.get('verdict', 'unknown').upper()}{suffix}\n")
 
-    if result.get("verdict") == "hold":
+        if changelog_fmt:
+            print(result["changelog"], end="")
+        else:
+            print(result["release_notes_markdown"], end="")
+
+        if want_version:
+            info = result["version_suggestion"]
+            if info.get("ambiguous"):
+                print(f"\nSuggested version: unavailable ({info['reason']})")
+            else:
+                print(f"\nSuggested version: {info['version']} ({info['bump']}) - {info['reason']}")
+
+    if getattr(args, "require_ready", False):
+        if result.get("verdict") != "ready":
+            sys.exit(1)
+    elif result.get("verdict") == "hold":
         sys.exit(1)
 
 

@@ -534,6 +534,58 @@ def build_parser() -> argparse.ArgumentParser:
         help="Base Git tag or ref to diff against HEAD (auto-detects latest tag if omitted).",
     )
     release_parser.add_argument(
+        "--base",
+        default=None,
+        help="Base Git tag, branch, or commit ref to compare against --head (cannot be combined with --since-tag).",
+    )
+    release_parser.add_argument(
+        "--head",
+        default="HEAD",
+        help="Head Git tag, branch, or commit ref to inspect (default HEAD).",
+    )
+    release_parser.add_argument(
+        "--expected-head-sha",
+        default=None,
+        help="Previously reviewed head commit SHA; marks output outdated if resolved head differs.",
+    )
+    release_parser.add_argument(
+        "--require-ready",
+        action="store_true",
+        default=False,
+        help="Exit with code 1 for any non-ready verdict (caution, hold, insufficient_evidence, or outdated).",
+    )
+    release_parser.add_argument(
+        "--suggest-version",
+        action="store_true",
+        default=False,
+        help="Suggest next SemVer version from detected changes without modifying files.",
+    )
+    release_parser.add_argument(
+        "--current-version",
+        default=None,
+        help="Current SemVer version string used with --suggest-version.",
+    )
+    release_parser.add_argument(
+        "--channel",
+        choices=("alpha", "beta", "rc"),
+        default=None,
+        help="Optional prerelease channel for --suggest-version.",
+    )
+    release_parser.add_argument(
+        "--changelog",
+        nargs="?",
+        const="md",
+        choices=("md", "markdown", "json"),
+        default=None,
+        help="Render redacted release notes draft in Markdown (default) or JSON.",
+    )
+    release_parser.add_argument(
+        "--template",
+        choices=("developer", "end_user", "github", "security", "engineering", "migration"),
+        default="github",
+        help="Template used with --changelog (default github).",
+    )
+    release_parser.add_argument(
         "--path",
         default=".",
         help="Path to the local Git repository (default current directory).",
