@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from datetime import datetime, timedelta, timezone
+import math
 import re
 import statistics
 from typing import Any, Mapping, Optional, Sequence
@@ -276,6 +277,29 @@ def _normalize_releases(releases: Sequence[Mapping[str, Any]]) -> list[dict[str,
     return stable if stable else prereleases
 
 
+def _format_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def compute_metric_delta_pp(
+    previous_pct: float | None,
+    current_pct: float | None,
+) -> float | None:
+    """Return signed percentage-point delta (current - previous), or None if missing."""
+    if previous_pct is None or current_pct is None:
+        return None
+    if isinstance(previous_pct, bool) or isinstance(current_pct, bool):
+        return None
+    try:
+        prev_val = float(previous_pct)
+        curr_val = float(current_pct)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(prev_val) and math.isfinite(curr_val)):
+        return None
+    return round(curr_val - prev_val, 2)
+
+
 def compute_dora_metrics(
     deployments: Sequence[Mapping[str, Any]],
     releases: Sequence[Mapping[str, Any]],
@@ -283,12 +307,15 @@ def compute_dora_metrics(
     *,
     window_days: int = 30,
     now_utc: Optional[datetime] = None,
+    observed_days: Optional[int] = None,
+    observed_start_utc: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """Compute DORA delivery metrics from GitHub Deployments with Releases fallback.
 
     Filters production deployments (``prod|production|live|release``), falling back
     to all deployments if no production environment is present, and falling back to
-    published GitHub Releases when deployment telemetry is absent.
+    published GitHub Releases when deployment telemetry is absent. Tracks requested
+    versus actual observed window coverage so partial caches are never marked verified.
     """
     safe_window_days = max(1, int(window_days))
 
@@ -303,6 +330,11 @@ def compute_dora_metrics(
         ref_now = max(candidate_times) if candidate_times else datetime.now(timezone.utc)
 
     window_start = ref_now - timedelta(days=safe_window_days)
+    requested_window = {
+        "start": _format_utc(window_start),
+        "end": _format_utc(ref_now),
+        "days": safe_window_days,
+    }
 
     window_deploys = [d for d in all_deploys if window_start <= d["dt"] <= ref_now]
     window_releases = [r for r in all_releases if window_start <= r["dt"] <= ref_now]
@@ -312,19 +344,32 @@ def compute_dora_metrics(
         if prod_deploys:
             events = prod_deploys
             env_filter = "production"
+            source = "production_deployments"
         else:
             events = window_deploys
             env_filter = "all_deployments_fallback"
+            source = "all_deployments_fallback"
         provenance = "github_deployments"
     elif window_releases:
         events = window_releases
         env_filter = "releases"
+        source = "github_releases_fallback"
         provenance = "github_releases_fallback"
     else:
         return {
             "provenance": "insufficient_data",
             "environment_filter": "none",
             "window_days": safe_window_days,
+            "requested_window": requested_window,
+            "actual_window": None,
+            "coverage": "none",
+            "source": "none",
+            "state": "insufficient_data",
+            "evidence_classification": {
+                "deployment_evidence": "none",
+                "is_fallback": False,
+                "rework_method": "none",
+            },
             "deployment_frequency_per_week": None,
             "lead_time_hours": None,
             "change_failure_rate_pct": None,
@@ -350,6 +395,63 @@ def compute_dora_metrics(
                 "mttr_incidents": 0,
             },
         }
+
+    # Resolve actual observed coverage so partial caches never masquerade as full windows.
+    parsed_observed_start = _parse_utc(observed_start_utc)
+    if parsed_observed_start is not None:
+        clamped_start = min(ref_now, max(window_start, parsed_observed_start))
+        raw_days = max(0.0, (ref_now - clamped_start).total_seconds() / 86400.0)
+        rounded_int = int(round(raw_days))
+        actual_days: int | float = (
+            rounded_int if abs(raw_days - rounded_int) < 1e-6 else round(raw_days, 2)
+        )
+        if actual_days <= 0:
+            coverage = "none"
+        elif clamped_start > window_start:
+            coverage = "incomplete"
+        else:
+            coverage = "complete"
+        actual_window: Optional[dict[str, Any]] = {
+            "start": _format_utc(clamped_start),
+            "end": _format_utc(ref_now),
+            "days": actual_days,
+        }
+    elif observed_days is not None:
+        clamped_days = max(0, min(int(observed_days), safe_window_days))
+        actual_start = ref_now - timedelta(days=clamped_days)
+        if clamped_days == 0:
+            coverage = "none"
+        elif clamped_days < safe_window_days:
+            coverage = "incomplete"
+        else:
+            coverage = "complete"
+        actual_window = {
+            "start": _format_utc(actual_start),
+            "end": _format_utc(ref_now),
+            "days": clamped_days,
+        }
+    else:
+        coverage = "complete"
+        actual_window = {
+            "start": _format_utc(window_start),
+            "end": _format_utc(ref_now),
+            "days": safe_window_days,
+        }
+
+    if coverage == "none":
+        state = "insufficient_data"
+    elif coverage == "incomplete":
+        state = "partial"
+    elif source == "production_deployments":
+        state = "verified"
+    else:
+        state = "fallback"
+
+    evidence_classification = {
+        "deployment_evidence": source,
+        "is_fallback": source != "production_deployments",
+        "rework_method": "deployment_and_commit_rework_proxy",
+    }
 
     events.sort(key=lambda item: item["dt"])
 
@@ -508,6 +610,12 @@ def compute_dora_metrics(
         "provenance": provenance,
         "environment_filter": env_filter,
         "window_days": safe_window_days,
+        "requested_window": requested_window,
+        "actual_window": actual_window,
+        "coverage": coverage,
+        "source": source,
+        "state": state,
+        "evidence_classification": evidence_classification,
         "deployment_frequency_per_week": deployment_frequency_per_week,
         "lead_time_hours": lead_time_hours,
         "change_failure_rate_pct": change_failure_rate_pct,
@@ -529,4 +637,4 @@ def compute_dora_metrics(
     }
 
 
-__all__ = ["compute_dora_metrics"]
+__all__ = ["compute_dora_metrics", "compute_metric_delta_pp"]

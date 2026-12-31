@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import combinations
 from typing import Any
 
@@ -456,8 +456,209 @@ def compute_temporal_coupling(
     return pairs[:safe_limit]
 
 
+def _format_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def build_hotspot_history(
+    commits: Iterable[NormalizedCommit | Mapping[str, Any]],
+    *,
+    bucket_days: int = 30,
+    max_nodes: int = 100,
+    max_edges: int = 300,
+    bucket_filter: str = "source_code",
+) -> dict[str, Any]:
+    """Build deterministic chronologically ordered hotspot windows and bounded graphs.
+
+    Partitions observed commits into fixed-width UTC windows, enforces node/edge
+    sampling bounds with explicit truncation indicators, and emits only observed
+    churn and co-change counts without fabricated remediation hours.
+    """
+    safe_bucket_days = max(1, min(int(bucket_days), 365))
+    safe_max_nodes = max(1, int(max_nodes))
+    safe_max_edges = max(1, int(max_edges))
+    clean_bucket = _normalize_bucket_filter(bucket_filter)
+
+    parsed_commits: list[tuple[datetime, list[tuple[str, int | None, FileBucket]]]] = []
+    skipped_no_ts = 0
+    for commit in commits:
+        _, _, date, _, files = _extract_commit_fields(commit)
+        ts = _commit_timestamp(date)
+        if ts == float("-inf"):
+            skipped_no_ts += 1
+            continue
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        eligible: list[tuple[str, int | None, FileBucket]] = []
+        seen_paths: set[str] = set()
+        for path, changes, bucket in files:
+            if clean_bucket != "all" and bucket != clean_bucket:
+                continue
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            eligible.append((path, changes, bucket))
+        parsed_commits.append((dt, eligible))
+
+    if not parsed_commits:
+        return {
+            "bucket_days": safe_bucket_days,
+            "sampling_bounds": {
+                "max_nodes": safe_max_nodes,
+                "max_edges": safe_max_edges,
+                "bucket_filter": clean_bucket,
+                "commits_analyzed": 0,
+                "commits_skipped_no_timestamp": skipped_no_ts,
+            },
+            "windows": [],
+            "nodes": [],
+            "edges": [],
+            "total_nodes": 0,
+            "total_edges": 0,
+            "truncated": False,
+        }
+
+    parsed_commits.sort(key=lambda item: item[0])
+    origin_dt = parsed_commits[0][0]
+    bucket_seconds = float(safe_bucket_days) * 86400.0
+
+    buckets: dict[int, list[tuple[datetime, list[tuple[str, int | None, FileBucket]]]]] = {}
+    for dt, eligible in parsed_commits:
+        idx = int((dt - origin_dt).total_seconds() // bucket_seconds)
+        buckets.setdefault(idx, []).append((dt, eligible))
+
+    global_node_touches: Counter[str] = Counter()
+    global_node_lines: Counter[str] = Counter()
+    global_node_buckets: dict[str, FileBucket] = {}
+    global_edges: Counter[tuple[str, str]] = Counter()
+
+    windows: list[dict[str, Any]] = []
+    any_window_truncated = False
+
+    for idx in sorted(buckets.keys()):
+        win_start = origin_dt + timedelta(days=idx * safe_bucket_days)
+        win_end = win_start + timedelta(days=safe_bucket_days)
+        win_commits = buckets[idx]
+
+        win_node_touches: Counter[str] = Counter()
+        win_node_lines: Counter[str] = Counter()
+        win_node_buckets: dict[str, FileBucket] = {}
+        win_edges: Counter[tuple[str, str]] = Counter()
+
+        for _, eligible in win_commits:
+            paths: list[str] = []
+            for path, changes, bucket in eligible:
+                paths.append(path)
+                win_node_touches[path] += 1
+                global_node_touches[path] += 1
+                win_node_buckets[path] = bucket
+                global_node_buckets[path] = bucket
+                if changes is not None:
+                    win_node_lines[path] += changes
+                    global_node_lines[path] += changes
+            sorted_paths = sorted(paths)
+            if len(sorted_paths) >= 2:
+                for file_a, file_b in combinations(sorted_paths, 2):
+                    win_edges[(file_a, file_b)] += 1
+                    global_edges[(file_a, file_b)] += 1
+
+        ranked_win_nodes = sorted(
+            win_node_touches.items(),
+            key=lambda item: (-item[1], item[0].casefold(), item[0]),
+        )
+        ranked_win_edges = sorted(
+            win_edges.items(),
+            key=lambda item: (-item[1], item[0][0].casefold(), item[0][1].casefold()),
+        )
+
+        win_total_nodes = len(ranked_win_nodes)
+        win_total_edges = len(ranked_win_edges)
+        win_truncated = (win_total_nodes > safe_max_nodes) or (win_total_edges > safe_max_edges)
+        if win_truncated:
+            any_window_truncated = True
+
+        windows.append(
+            {
+                "start": _format_utc(win_start),
+                "end": _format_utc(win_end),
+                "commit_count": len(win_commits),
+                "active_files": win_total_nodes,
+                "total_touches": sum(win_node_touches.values()),
+                "top_files": [
+                    {
+                        "file": path,
+                        "file_bucket": win_node_buckets.get(path, "source_code"),
+                        "touches": touches,
+                        "line_changes": win_node_lines.get(path, 0),
+                    }
+                    for path, touches in ranked_win_nodes[:safe_max_nodes]
+                ],
+                "coupling_edges": [
+                    {
+                        "file_a": file_a,
+                        "file_b": file_b,
+                        "shared_commits": shared,
+                    }
+                    for (file_a, file_b), shared in ranked_win_edges[:safe_max_edges]
+                ],
+                "total_nodes": win_total_nodes,
+                "total_edges": win_total_edges,
+                "truncated": win_truncated,
+            }
+        )
+
+    ranked_global_nodes = sorted(
+        global_node_touches.items(),
+        key=lambda item: (-item[1], item[0].casefold(), item[0]),
+    )
+    ranked_global_edges = sorted(
+        global_edges.items(),
+        key=lambda item: (-item[1], item[0][0].casefold(), item[0][1].casefold()),
+    )
+
+    total_nodes = len(ranked_global_nodes)
+    total_edges = len(ranked_global_edges)
+    truncated = (
+        (total_nodes > safe_max_nodes)
+        or (total_edges > safe_max_edges)
+        or any_window_truncated
+    )
+
+    return {
+        "bucket_days": safe_bucket_days,
+        "sampling_bounds": {
+            "max_nodes": safe_max_nodes,
+            "max_edges": safe_max_edges,
+            "bucket_filter": clean_bucket,
+            "commits_analyzed": len(parsed_commits),
+            "commits_skipped_no_timestamp": skipped_no_ts,
+        },
+        "windows": windows,
+        "nodes": [
+            {
+                "file": path,
+                "file_bucket": global_node_buckets.get(path, "source_code"),
+                "touches": touches,
+                "line_changes": global_node_lines.get(path, 0),
+            }
+            for path, touches in ranked_global_nodes[:safe_max_nodes]
+        ],
+        "edges": [
+            {
+                "file_a": file_a,
+                "file_b": file_b,
+                "shared_commits": shared,
+            }
+            for (file_a, file_b), shared in ranked_global_edges[:safe_max_edges]
+        ],
+        "total_nodes": total_nodes,
+        "total_edges": total_edges,
+        "truncated": truncated,
+    }
+
+
 __all__ = [
     "build_churn_findings",
+    "build_hotspot_history",
     "compute_14d_rework_rate",
     "compute_temporal_coupling",
 ]
