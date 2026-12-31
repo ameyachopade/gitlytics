@@ -16,7 +16,7 @@ STATIC_HEADERS = STATIC_DIR / "_headers"
 STATIC_ASSETS = STATIC_DIR / "assets"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
-EXPECTED_STATIC_VERSION = "0.15.0"
+EXPECTED_STATIC_VERSION = "0.16.0"
 
 FORBIDDEN_CLOUD_CHUNK_PREFIXES = (
     "McpWorkspaceView",

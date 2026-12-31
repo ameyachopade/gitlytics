@@ -63,8 +63,8 @@ def test_pyproject_version_and_optional_extras_contract():
 
     data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     project = data["project"]
-    assert project["version"] == "0.15.0"
-    assert _version.__version__ == "0.15.0"
+    assert project["version"] == "0.16.0"
+    assert _version.__version__ == "0.16.0"
 
     base_deps = {_package_name(req) for req in project["dependencies"]}
     assert "pandas" not in base_deps
@@ -137,7 +137,7 @@ def test_core_and_cli_flows_succeed_with_pandas_and_numpy_blocked(tmp_path: Path
     )
     assert result.returncode == 0, result.stdout + "\n" + result.stderr
     payload = json.loads(result.stdout)
-    assert payload["version"] == "0.15.0"
+    assert payload["version"] == "0.16.0"
     assert payload["doctor_files"] == 1
     assert payload["report_has_md"] is True
     assert payload["analysis_repo"] == "sample-repo"
