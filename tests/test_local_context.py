@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -155,3 +156,33 @@ def test_render_local_view_and_cli_handlers_emit_valid_json(tmp_path: Path, caps
         captured = capsys.readouterr()
         parsed = json.loads(captured.out)
         assert isinstance(parsed, dict)
+
+
+def test_build_local_context_marks_budget_exceeded_on_tiny_budget(tmp_path: Path):
+    from gitlytics.intelligence.context import build_local_context
+
+    repo = _init_repo(tmp_path / "tiny_budget_repo")
+
+    full = build_local_context(repo, files=("src/core.py",), budget=4000)
+    assert full["truncated"] is False
+    assert full["budget_exceeded"] is False
+    full_serialized_len = len(json.dumps(full, separators=(",", ":"), default=str))
+    assert full["estimated_tokens"] == max(1, math.ceil(full_serialized_len / 4.0))
+
+    tiny = build_local_context(repo, files=("src/core.py",), budget=20)
+    assert tiny["truncated"] is True
+    assert tiny["budget_exceeded"] is True
+    assert "mandatory_exceeds_char_cap" in tiny["omissions"]
+    assert any("char_cap" in w for w in tiny["warnings"])
+    tiny_serialized_len = len(json.dumps(tiny, separators=(",", ":"), default=str))
+    assert tiny["estimated_tokens"] == max(1, math.ceil(tiny_serialized_len / 4.0))
+    assert tiny["estimated_tokens"] > tiny["token_budget"]
+    for key in (
+        "repo_name",
+        "blockers",
+        "reasons",
+        "sources",
+        "warnings",
+        "suggested_test_commands",
+    ):
+        assert key in tiny

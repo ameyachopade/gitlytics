@@ -188,13 +188,13 @@ def handle_workspace_command(args: Any) -> int:
         days = int(getattr(args, "days", 30) or 30)
         raw_repos = getattr(args, "repos", None)
         try:
-            roots = _canonicalize_roots(raw_repos) if raw_repos else load_workspace_config(cfg_path)
+            root_paths: list[Path] = _canonicalize_roots(raw_repos) if raw_repos else load_workspace_config(cfg_path)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
         data_dir_raw = getattr(args, "data_dir", None)
         data_dir = Path(data_dir_raw).expanduser().resolve() if data_dir_raw else None
-        result = analyze_workspace(tuple(roots), days=days, data_dir=data_dir)
+        result = analyze_workspace(tuple(root_paths), days=days, data_dir=data_dir)
         if want_json:
             print(json.dumps(result, indent=2))
         else:
