@@ -141,7 +141,7 @@ Live command list: `gitlytics --help`. Version 0.16.0 ships these commands:
 | `report` | Generate a Markdown or JSON maintainer digest from local CSV archives | `gitlytics report --data-dir ./data` |
 | `analyze` | Analyze a local Git checkout offline (velocity, bus factor, churn hotspots) | `gitlytics analyze .` |
 | `audit` | Run a pure-Git repository audit (agent readiness, CODEOWNERS, architecture) | `gitlytics audit .` |
-| `hook` | Install, remove, or run coding-agent pre-edit risk hooks | `gitlytics hook install` |
+| `hook` | Install, remove, or run coding-agent pre-edit risk hooks | `gitlytics hook install --agent cursor` |
 | `test-impact` | Map changed or specified source files to impacted tests | `gitlytics test-impact --staged` |
 | `mcp` | Start the local stdio MCP server or run offline diagnostics | `gitlytics mcp check --json` |
 | `release-check` | Pre-release readiness and Python plus JS/TS exported-symbol diffs | `gitlytics release-check --since-tag v1.0.0 --json` |
@@ -247,13 +247,21 @@ gitlytics.serve_dashboard(
     token="ghp_your_token",
     data_dir="./data",
 )
+
+# 5. Offline Git intelligence (lazy; does not import requests)
+report = gitlytics.analyze_local_repo(".", days=30, include_diff_maintainability=False)
+context = gitlytics.build_local_context(".", budget=4000)
+release = gitlytics.run_local_release_check(".", expected_base_sha=None)
 ```
+
+Intelligence helpers are also available from their modules: `gitlytics.intelligence.local_git.analyze_local_repo`, `gitlytics.intelligence.context.build_local_context`, and `gitlytics.intelligence.release_readiness.run_local_release_check`. `import gitlytics` stays lazy and does not import `requests` until a traffic function is used.
 
 <details>
 <summary><b>Typed Exceptions Exported from <code>gitlytics</code></b></summary>
 
 <br/>
 
+- `GitlyticsError` - base exception for Gitlytics errors
 - `GitHubAPIError` - upstream GitHub API error
 - `GitHubRateLimitError` - rate-limit quota exhausted
 - `NoTrafficDataError` - no traffic records available for the target window

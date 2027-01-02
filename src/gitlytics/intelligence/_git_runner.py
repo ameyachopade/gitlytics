@@ -4,8 +4,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
+import stat
 import subprocess
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -17,6 +22,22 @@ _LS_TREE_PATH_CHUNK_SIZE = 400
 _LS_TREE_MAX_CHUNK_CHARS = 16_000
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _HEX_SHA_RE = re.compile(r"\A[0-9a-fA-F]{40,64}\Z")
+_GIT_CACHE_MAX = 128
+_GIT_CACHE_MAX_ENTRY_BYTES = 4 * 1024 * 1024
+_GIT_CACHE_MAX_TOTAL_BYTES = 16 * 1024 * 1024
+_MAX_PACKED_REFS_BYTES = 4 * 1024 * 1024
+_CACHEABLE_SIMPLE_SUBCMDS = frozenset({"log", "ls-tree", "cat-file", "ls-files"})
+_CACHEABLE_REV_PARSE_ARGS = frozenset(
+    {
+        ("--show-toplevel",),
+        ("--is-shallow-repository",),
+        ("HEAD",),
+        ("--verify", "HEAD"),
+    }
+)
+_git_cache: "OrderedDict[tuple[object, ...], subprocess.CompletedProcess[bytes]]" = OrderedDict()
+_git_cache_bytes = 0
+_git_cache_lock = threading.Lock()
 
 
 def validate_git_ref(ref: str) -> str:
@@ -58,6 +79,202 @@ def validate_repo_relative_path(path: str) -> str:
     return "/".join(parts)
 
 
+def clear_git_cache() -> None:
+    """Drop cached Git subprocess results so tests and long-lived processes can reset."""
+    global _git_cache_bytes
+    with _git_cache_lock:
+        _git_cache.clear()
+        _git_cache_bytes = 0
+
+
+def _git_cache_enabled() -> bool:
+    return os.environ.get("GITLYTICS_GIT_CACHE", "1").strip() != "0"
+
+
+def _entry_size_bytes(proc: subprocess.CompletedProcess[bytes]) -> int:
+    return len(proc.stdout or b"") + len(proc.stderr or b"")
+
+
+def _is_cacheable_git_args(args: Sequence[str]) -> bool:
+    """Allow caching only for HEAD/index-pure read-only Git invocations."""
+    idx = 0
+    total = len(args)
+    while idx < total:
+        token = args[idx]
+        if token == "-c":
+            idx += 2
+            continue
+        if token.startswith("-c") and len(token) > 2:
+            idx += 1
+            continue
+        break
+    if idx >= total:
+        return False
+    subcmd = args[idx]
+    rest = tuple(args[idx + 1 :])
+    if subcmd in _CACHEABLE_SIMPLE_SUBCMDS:
+        return True
+    if subcmd == "diff":
+        flags = rest[: rest.index("--")] if "--" in rest else rest
+        return "--cached" in flags or "--staged" in flags
+    if subcmd == "rev-parse":
+        return rest in _CACHEABLE_REV_PARSE_ARGS
+    return False
+
+
+def _read_bounded_bytes(path: Path, max_bytes: int) -> bytes | None:
+    """Read at most max_bytes from a regular non-symlink file."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with path.open("rb") as fh:
+            return fh.read(max_bytes)
+    except OSError:
+        return None
+
+
+def _resolve_common_git_dir(git_dir: Path) -> Path | None:
+    """Resolve the shared common git dir for linked worktrees via git_dir/commondir."""
+    raw_bytes = _read_bounded_bytes(git_dir / "commondir", 1024)
+    if not raw_bytes:
+        return None
+    raw_text = raw_bytes.decode("utf-8", errors="replace").strip()
+    if not raw_text or "\x00" in raw_text:
+        return None
+    candidate = Path(raw_text)
+    if not candidate.is_absolute():
+        candidate = git_dir / candidate
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    return resolved if resolved.is_dir() else None
+
+
+def _find_git_dir(repo_dir: Path) -> Path | None:
+    current = repo_dir
+    for _ in range(64):
+        git_path = current / ".git"
+        try:
+            if git_path.is_file():
+                text = git_path.read_text(encoding="utf-8", errors="replace").strip()
+                if text.lower().startswith("gitdir:"):
+                    raw = text.split(":", 1)[1].strip()
+                    candidate = Path(raw)
+                    if not candidate.is_absolute():
+                        candidate = (current / candidate).resolve()
+                    return candidate if candidate.is_dir() else None
+            if git_path.is_dir():
+                return git_path
+        except OSError:
+            return None
+        if current.parent == current:
+            break
+        current = current.parent
+    return None
+
+
+def _read_head_sha(git_dir: Path) -> str | None:
+    raw_bytes = _read_bounded_bytes(git_dir / "HEAD", 512)
+    if raw_bytes is None:
+        return None
+    raw = raw_bytes.decode("utf-8", errors="replace").strip()
+    if raw.startswith("ref:"):
+        ref = raw.split(":", 1)[1].strip()
+        if (
+            not ref
+            or not ref.startswith("refs/")
+            or ".." in ref
+            or "\\" in ref
+            or "\x00" in ref
+        ):
+            return None
+        search_dirs = [git_dir]
+        common_dir = _resolve_common_git_dir(git_dir)
+        if common_dir is not None and common_dir != git_dir:
+            search_dirs.append(common_dir)
+
+        ref_parts = ref.split("/")
+        for base_dir in search_dirs:
+            try:
+                resolved_base = base_dir.resolve()
+                cur = base_dir
+                for part in ref_parts:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        return None
+                ref_path = cur
+                resolved_ref = ref_path.resolve()
+                if not resolved_ref.is_relative_to(resolved_base):
+                    return None
+            except OSError:
+                continue
+            ref_bytes = _read_bounded_bytes(ref_path, 128)
+            if ref_bytes is not None:
+                sha = ref_bytes.decode("ascii", errors="replace").strip()
+                if _HEX_SHA_RE.fullmatch(sha):
+                    return sha.lower()
+
+        for base_dir in search_dirs:
+            packed_bytes = _read_bounded_bytes(base_dir / "packed-refs", _MAX_PACKED_REFS_BYTES)
+            if not packed_bytes:
+                continue
+            for line in packed_bytes.decode("utf-8", errors="replace").splitlines():
+                if not line or line.startswith("#") or line.startswith("^"):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == ref and _HEX_SHA_RE.fullmatch(parts[0]):
+                    return parts[0].lower()
+        return None
+    if _HEX_SHA_RE.fullmatch(raw):
+        return raw.lower()
+    return None
+
+
+def _index_mtime_ns(git_dir: Path) -> int:
+    try:
+        return (git_dir / "index").stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _git_cache_key(
+    repo_dir: str | Path,
+    args: Sequence[str],
+    stdin_bytes: bytes | None,
+) -> tuple[object, ...] | None:
+    try:
+        resolved = Path(repo_dir).expanduser().resolve()
+    except OSError:
+        return None
+    git_dir = _find_git_dir(resolved)
+    if git_dir is None:
+        return None
+    head_sha = _read_head_sha(git_dir)
+    if not head_sha:
+        return None
+    stdin_digest = hashlib.sha256(stdin_bytes).hexdigest() if stdin_bytes is not None else None
+    # HEAD and index mtime are part of the key so a new commit or staged change cannot reuse stale stdout.
+    return (str(resolved), head_sha, _index_mtime_ns(git_dir), tuple(args), stdin_digest)
+
+
+def _copy_completed_process(
+    proc: subprocess.CompletedProcess[bytes],
+) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.CompletedProcess(
+        args=proc.args,
+        returncode=proc.returncode,
+        stdout=proc.stdout,
+        stderr=proc.stderr,
+    )
+
+
+def _raise_git_failure(args: Sequence[str], proc: subprocess.CompletedProcess[bytes]) -> None:
+    err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+    raise ValueError(err or f"git {' '.join(args)} failed with exit code {proc.returncode}.")
+
+
 def run_git_bytes(
     repo_dir: str | Path,
     args: Sequence[str],
@@ -67,6 +284,22 @@ def run_git_bytes(
     timeout: int = DEFAULT_GIT_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[bytes]:
     """Execute a read-only Git subprocess in binary mode without a shell."""
+    global _git_cache_bytes
+    cache_key = (
+        _git_cache_key(repo_dir, args, stdin_bytes)
+        if (_git_cache_enabled() and _is_cacheable_git_args(args))
+        else None
+    )
+    if cache_key is not None:
+        with _git_cache_lock:
+            cached = _git_cache.get(cache_key)
+            if cached is not None:
+                _git_cache.move_to_end(cache_key)
+                proc = _copy_completed_process(cached)
+                if check and proc.returncode != 0:
+                    _raise_git_failure(args, proc)
+                return proc
+
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_dir), *args],
@@ -85,9 +318,26 @@ def run_git_bytes(
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("git command timed out while inspecting repository.") from exc
 
+    if cache_key is not None and proc.returncode == 0:
+        entry_bytes = _entry_size_bytes(proc)
+        if entry_bytes <= _GIT_CACHE_MAX_ENTRY_BYTES:
+            copied = _copy_completed_process(proc)
+            with _git_cache_lock:
+                existing = _git_cache.pop(cache_key, None)
+                if existing is not None:
+                    _git_cache_bytes = max(0, _git_cache_bytes - _entry_size_bytes(existing))
+                _git_cache[cache_key] = copied
+                _git_cache.move_to_end(cache_key)
+                _git_cache_bytes += entry_bytes
+                while (
+                    len(_git_cache) > _GIT_CACHE_MAX
+                    or _git_cache_bytes > _GIT_CACHE_MAX_TOTAL_BYTES
+                ):
+                    _, evicted = _git_cache.popitem(last=False)
+                    _git_cache_bytes = max(0, _git_cache_bytes - _entry_size_bytes(evicted))
+
     if check and proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
-        raise ValueError(err or f"git {' '.join(args)} failed with exit code {proc.returncode}.")
+        _raise_git_failure(args, proc)
     return proc
 
 
@@ -354,6 +604,7 @@ __all__ = [
     "DEFAULT_MAX_BLOB_BYTES",
     "DEFAULT_MAX_FILES",
     "DEFAULT_MAX_TOTAL_BYTES",
+    "clear_git_cache",
     "normalize_repo_path",
     "read_blobs_by_sha_size_bounded",
     "read_blobs_size_bounded",

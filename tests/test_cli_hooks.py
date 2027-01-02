@@ -446,7 +446,7 @@ def test_hooks_remediation_guards_and_edge_cases(tmp_path: Path, monkeypatch, ca
     real_run_git = hooks._run_git
 
     def _timeout_on_diff(cwd, args, *, timeout_s):
-        if "diff" in args and "--diff-filter=D" in args:
+        if "diff" in args and "--cached" in args:
             return None
         return real_run_git(cwd, args, timeout_s=timeout_s)
 
@@ -544,7 +544,7 @@ def test_hook_check_incomplete_denies_skip_in_blocking_and_marks_advisory_incomp
     real_run_git = hooks._run_git
 
     def _timeout_on_diff(cwd, args, *, timeout_s):
-        if "diff" in args and "--diff-filter=D" in args:
+        if "diff" in args and "--cached" in args:
             return None
         return real_run_git(cwd, args, timeout_s=timeout_s)
 

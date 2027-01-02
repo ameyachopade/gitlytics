@@ -495,6 +495,7 @@ def _cmd_release_check(args) -> None:
             base=base_ref,
             head=getattr(args, "head", "HEAD") or "HEAD",
             expected_head_sha=getattr(args, "expected_head_sha", None),
+            expected_base_sha=getattr(args, "expected_base_sha", None),
         )
         want_version = bool(getattr(args, "suggest_version", False))
         changelog_fmt = getattr(args, "changelog", None)
@@ -572,7 +573,7 @@ def _cmd_release_check(args) -> None:
     if getattr(args, "require_ready", False):
         if result.get("verdict") != "ready":
             sys.exit(1)
-    elif result.get("verdict") == "hold":
+    elif result.get("verdict") in ("hold", "outdated"):
         sys.exit(1)
 
 

@@ -787,6 +787,10 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Expected resolved head commit SHA; marks verdict outdated if moved.",
                 },
+                "expected_base_sha": {
+                    "type": "string",
+                    "description": "Expected resolved base commit SHA; marks verdict outdated if moved.",
+                },
                 "current_version": {
                     "type": "string",
                     "description": "Current version string for SemVer suggestion.",
@@ -834,6 +838,7 @@ LOCAL_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "head_sha": {"type": "string"},
                 "checkout_head_sha": {"type": "string"},
                 "expected_head_sha": {"type": "string"},
+                "expected_base_sha": {"type": "string"},
                 "breaking_symbol_count": {"type": "integer"},
                 "breaking_symbols": {"type": "array", "items": {"type": "object"}},
                 "commit_count": {"type": "integer"},

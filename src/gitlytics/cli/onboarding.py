@@ -555,9 +555,9 @@ def handle_init_command(
     args: Any,
     *,
     stdin_is_tty: bool | None = None,
-    stdin: TextIO = sys.stdin,
-    out: TextIO = sys.stdout,
-    err: TextIO = sys.stderr,
+    stdin: TextIO | None = None,
+    out: TextIO | None = None,
+    err: TextIO | None = None,
     home: Path | None = None,
     cwd: Path | None = None,
     which: Callable[[str], str | None] = shutil.which,
@@ -565,6 +565,9 @@ def handle_init_command(
 ) -> int:
     """CLI handler for `gitlytics init` with diff preview and explicit `--apply` confirmation."""
     del which, runner
+    stdin = sys.stdin if stdin is None else stdin
+    out = sys.stdout if out is None else out
+    err = sys.stderr if err is None else err
     is_tty = sys.stdin.isatty() if stdin_is_tty is None else stdin_is_tty
     resolved_root = Path(cwd) if cwd is not None else Path.cwd()
     agent = str(getattr(args, "agent", None) or "cursor")
@@ -627,17 +630,50 @@ def handle_init_command(
         return 1
 
     needs_manual = any(r["status"] in ("manual", "unsupported") for r in results)
+    summary_report = None if (uninstall or needs_manual) else _first_run_summary(resolved_root)
     payload = {
         "applied": True,
         "plan_digest": digest,
         "results": results,
     }
+    if summary_report is not None:
+        payload["summary"] = summary_report
     if as_json:
         out.write(json.dumps(payload, indent=2) + "\n")
     else:
         for res in results:
             out.write(f"[{res['agent']}] {res['status']}: {res['detail']}\n")
+        if summary_report is not None:
+            from gitlytics.cli.local_views import render_local_view
+
+            out.write(render_local_view(summary_report, output="text"))
     return 2 if needs_manual else 0
+
+
+def _first_run_summary(root: Path) -> dict[str, Any] | None:
+    """Return a local summary after init apply, or None when the directory is not a Git repo."""
+    try:
+        from gitlytics.intelligence.local_git import analyze_local_repo
+
+        data = analyze_local_repo(
+            root,
+            days=90,
+            include_diff_maintainability=False,
+        )
+    except (ValueError, RuntimeError, OSError):
+        return None
+    return {
+        "view": "summary",
+        "repo_name": data["repo_name"],
+        "branch": data["branch"],
+        "days": data["days"],
+        "total_commits": data.get("total_commits", 0),
+        "active_authors": data.get("active_authors", 0),
+        "bus_factor": data.get("bus_factor"),
+        "health_score_breakdown": data.get("health_score_breakdown"),
+        "hotspots_count": len(data.get("hotspots") or []),
+        "hotspots": data.get("hotspots") or [],
+    }
 
 
 __all__ = [

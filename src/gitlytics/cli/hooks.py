@@ -509,18 +509,50 @@ def run_hook_check(
             checked_files.append(sanitized)
 
     had_explicit_inputs = bool(raw_candidates)
-    if not checked_files and not had_explicit_inputs and _remaining_timeout(deadline) > 0.0:
-        staged_out = _run_git(
+
+    # Single staged diff call serves both implicit target-file discovery and test-deletion checks.
+    staged_diff_out: str | None = None
+    if _remaining_timeout(deadline) > 0.0:
+        staged_diff_out = _run_git(
             repo_root,
-            ["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACDMR", "--"],
+            ["-c", "core.quotepath=false", "diff", "--cached", "--name-status", "-z", "--"],
             timeout_s=_remaining_timeout(deadline),
         )
-        if staged_out:
-            for chunk in staged_out.split("\x00"):
-                sanitized = _sanitize_repo_file(chunk, repo_root)
-                if sanitized and sanitized not in seen_files:
-                    seen_files.add(sanitized)
-                    checked_files.append(sanitized)
+
+    deletion_check_completed = staged_diff_out is not None
+    staged_changed: list[str] = []
+    deleted_tests: list[str] = []
+    if staged_diff_out:
+        tokens = staged_diff_out.split("\x00")
+        idx = 0
+        total_tokens = len(tokens)
+        while idx < total_tokens:
+            status = tokens[idx]
+            if not status:
+                idx += 1
+                continue
+            code = status[0]
+            if code in ("R", "C"):
+                if idx + 2 < total_tokens:
+                    norm = _sanitize_repo_file(tokens[idx + 2], repo_root)
+                    if norm:
+                        staged_changed.append(norm)
+                idx += 3
+            else:
+                if idx + 1 < total_tokens:
+                    norm = _sanitize_repo_file(tokens[idx + 1], repo_root)
+                    if norm:
+                        if code == "D" and _is_test_path(norm):
+                            deleted_tests.append(norm)
+                        if code in ("A", "C", "D", "M", "R"):
+                            staged_changed.append(norm)
+                idx += 2
+
+    if not checked_files and not had_explicit_inputs:
+        for norm in staged_changed:
+            if norm not in seen_files:
+                seen_files.add(norm)
+                checked_files.append(norm)
 
     warnings: list[dict[str, Any]] = []
     highest_rank = _SEVERITY_RANK["low"]
@@ -554,32 +586,18 @@ def run_hook_check(
         )
 
     # 2. Staged test-file deletions always raise a high-severity warning.
-    deletion_check_completed = False
-    if _remaining_timeout(deadline) > 0.0:
-        deleted_out = _run_git(
-            repo_root,
-            ["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z", "--diff-filter=D", "--"],
-            timeout_s=_remaining_timeout(deadline),
+    if deleted_tests:
+        highest_rank = max(highest_rank, _SEVERITY_RANK["high"])
+        should_block = True
+        warnings.append(
+            {
+                "kind": "deleted_tests",
+                "rule_id": "staged-test-deletion",
+                "severity": "high",
+                "files": deleted_tests[:10],
+                "message": f"Staged deletion removes {len(deleted_tests)} test file(s).",
+            }
         )
-        if deleted_out is not None:
-            deletion_check_completed = True
-            deleted_tests = [
-                norm
-                for chunk in deleted_out.split("\x00")
-                if chunk and (norm := _sanitize_repo_file(chunk, repo_root)) and _is_test_path(norm)
-            ]
-            if deleted_tests:
-                highest_rank = max(highest_rank, _SEVERITY_RANK["high"])
-                should_block = True
-                warnings.append(
-                    {
-                        "kind": "deleted_tests",
-                        "rule_id": "staged-test-deletion",
-                        "severity": "high",
-                        "files": deleted_tests[:10],
-                        "message": f"Staged deletion removes {len(deleted_tests)} test file(s).",
-                    }
-                )
 
     incomplete = False
     if not deletion_check_completed:

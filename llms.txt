@@ -91,9 +91,12 @@ df = gitlytics.fetch_traffic(token="ghp_...", return_format="dataframe")  # need
 gitlytics.sync(token="ghp_...", data_dir="./data")
 points = gitlytics.fetch_star_history(owner="ameyachopade", repo="gitlytics", token="ghp_...")
 gitlytics.serve_dashboard(host="127.0.0.1", port=8080, data_dir="./data")
+report = gitlytics.analyze_local_repo(".", days=30, include_diff_maintainability=False)
+context = gitlytics.build_local_context(".", budget=4000)
+release = gitlytics.run_local_release_check(".")
 ```
 
-Public exports include `fetch_traffic`, `sync`, `fetch_star_history`, `serve_dashboard`, `read_csv_df`, and typed GitHub errors.
+Public exports include `fetch_traffic`, `sync`, `fetch_star_history`, `serve_dashboard`, `read_csv_df`, `analyze_local_repo`, `build_local_context`, `run_local_release_check`, `GitlyticsError`, and typed GitHub errors. Intelligence entry points are lazy: `import gitlytics` does not import `requests` until a traffic function is used. Equivalent module paths are `gitlytics.intelligence.local_git.analyze_local_repo`, `gitlytics.intelligence.context.build_local_context`, and `gitlytics.intelligence.release_readiness.run_local_release_check`.
 
 ## CSV traffic vault
 

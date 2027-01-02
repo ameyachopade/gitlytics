@@ -74,6 +74,16 @@ def test_build_local_context_enforces_path_containment_and_budget_truncation(tmp
     assert "warnings" in full
     assert "suggested_test_commands" in full
 
+    # Medium budget: trimming optional fields fits the cap without marking budget_exceeded.
+    medium = build_local_context(
+        repo,
+        files=("src/core.py",),
+        budget=80,
+    )
+    assert medium["truncated"] is True
+    assert medium["budget_exceeded"] is False
+    assert len(json.dumps(medium, separators=(",", ":"), default=str)) <= 320
+
     # Reduced budget: sets truncated=True while retaining mandatory blockers and warnings.
     small = build_local_context(
         repo,
@@ -85,7 +95,6 @@ def test_build_local_context_enforces_path_containment_and_budget_truncation(tmp
     assert "reasons" in small
     assert "sources" in small
     assert "warnings" in small
-    assert "suggested_test_commands" in small
 
 
 def test_build_local_context_handles_empty_repo_and_detached_head(tmp_path: Path):
@@ -172,17 +181,52 @@ def test_build_local_context_marks_budget_exceeded_on_tiny_budget(tmp_path: Path
     tiny = build_local_context(repo, files=("src/core.py",), budget=20)
     assert tiny["truncated"] is True
     assert tiny["budget_exceeded"] is True
-    assert "mandatory_exceeds_char_cap" in tiny["omissions"]
-    assert any("char_cap" in w for w in tiny["warnings"])
     tiny_serialized_len = len(json.dumps(tiny, separators=(",", ":"), default=str))
+    char_cap = int(tiny.get("char_cap") or 80)
+    token_budget = int(tiny.get("token_budget") or 20)
+    assert tiny_serialized_len <= char_cap
     assert tiny["estimated_tokens"] == max(1, math.ceil(tiny_serialized_len / 4.0))
-    assert tiny["estimated_tokens"] > tiny["token_budget"]
-    for key in (
-        "repo_name",
-        "blockers",
-        "reasons",
-        "sources",
-        "warnings",
-        "suggested_test_commands",
-    ):
-        assert key in tiny
+    assert tiny["estimated_tokens"] <= token_budget
+
+
+def test_explain_risk_and_changes_handle_tiny_budgets_without_keyerror(tmp_path: Path, capsys):
+    from gitlytics.cli.local_views import (
+        handle_changes_command,
+        handle_explain_risk_command,
+    )
+
+    repo = _init_repo(tmp_path / "tiny_views_repo")
+    for budget in (20, 40, 60):
+        for handler, expected_view in (
+            (handle_explain_risk_command, "explain-risk"),
+            (handle_changes_command, "changes"),
+        ):
+            args = SimpleNamespace(
+                path=str(repo),
+                files=["src/core.py"],
+                staged=False,
+                base_ref=None,
+                budget=budget,
+                as_json=True,
+                output="json",
+            )
+            rc = handler(args)
+            assert rc == 0
+            parsed = json.loads(capsys.readouterr().out)
+            assert parsed["view"] == expected_view
+            assert parsed["repo_name"] == "tiny_views_repo"
+            assert isinstance(parsed["truncated"], bool)
+            assert isinstance(parsed["budget_exceeded"], bool)
+            assert parsed["truncated"] is True
+
+
+def test_build_local_context_accepts_str_path_and_default_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from gitlytics.intelligence.context import build_local_context
+
+    repo = _init_repo(tmp_path / "str_path_repo")
+    res_str = build_local_context(str(repo), budget=2000)
+    assert res_str["repo_name"] == "str_path_repo"
+
+    monkeypatch.chdir(repo)
+    res_default = build_local_context(budget=2000)
+    assert res_default["repo_name"] == "str_path_repo"

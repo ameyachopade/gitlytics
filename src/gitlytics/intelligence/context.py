@@ -79,7 +79,7 @@ def _estimate_tokens(payload: Any) -> int:
 
 
 def build_local_context(
-    root: Path,
+    root: str | Path = ".",
     *,
     files: tuple[str, ...] | Sequence[str] = (),
     staged: bool = False,
@@ -226,19 +226,40 @@ def build_local_context(
         for _ in range(3):
             serialized = json.dumps(payload, separators=(",", ":"), default=str)
             est = max(1, math.ceil(len(serialized) / 4.0))
-            if payload["estimated_tokens"] == est:
+            if payload.get("estimated_tokens") == est:
                 break
             payload["estimated_tokens"] = est
         return len(serialized)
 
-    # Trim supporting collections in priority order when exceeding conservative 4*budget char cap,
-    # always preserving mandatory blockers, reasons, sources, warnings, and suggested_test_commands.
-    trimmable_keys = ("ownership", "temporal_coupling", "hotspots", "impacted_tests")
+    # Trim and drop optional fields first while keeping budget_exceeded=False. Only set
+    # budget_exceeded=True and trim mandatory fields if the packet still exceeds char_cap.
+    optional_collection_keys = (
+        "ownership",
+        "temporal_coupling",
+        "hotspots",
+        "impacted_tests",
+        "target_files",
+        "suggested_test_commands",
+        "coverage",
+    )
+    optional_pop_order = (
+        "ownership",
+        "temporal_coupling",
+        "hotspots",
+        "impacted_tests",
+        "target_files",
+        "suggested_test_commands",
+        "coverage",
+        "token_estimate_label",
+        "path",
+        "branch",
+        "omissions",
+    )
     serialized_len = _sync_estimated_tokens()
     if serialized_len > char_cap:
         payload["truncated"] = True
         serialized_len = _sync_estimated_tokens()
-        for key in trimmable_keys:
+        for key in optional_collection_keys:
             if serialized_len <= char_cap:
                 break
             val = payload.get(key)
@@ -250,13 +271,41 @@ def build_local_context(
                 payload[key] = {}
                 payload["omissions"].append(f"trimmed:{key}")
                 serialized_len = _sync_estimated_tokens()
+        for key in optional_pop_order:
+            if serialized_len <= char_cap:
+                break
+            if key in payload:
+                payload.pop(key, None)
+                serialized_len = _sync_estimated_tokens()
+
         if serialized_len > char_cap:
             payload["budget_exceeded"] = True
-            payload["omissions"].append("mandatory_exceeds_char_cap")
-            payload["warnings"].append(
-                f"Mandatory context fields exceed char_cap ({char_cap} chars) for token budget {safe_budget}."
+            serialized_len = _sync_estimated_tokens()
+            for key in ("warnings", "reasons", "sources", "blockers"):
+                while serialized_len > char_cap and isinstance(payload.get(key), list) and payload[key]:
+                    payload[key] = payload[key][:-1]
+                    serialized_len = _sync_estimated_tokens()
+            for key in ("risk_level", "repo_name"):
+                if serialized_len <= char_cap:
+                    break
+                if key in payload and payload[key]:
+                    payload[key] = ""
+                    serialized_len = _sync_estimated_tokens()
+            mandatory_drop_order = (
+                "token_budget",
+                "char_cap",
+                "risk_level",
+                "repo_name",
+                "warnings",
+                "reasons",
+                "sources",
+                "blockers",
             )
-            _sync_estimated_tokens()
+            for key in mandatory_drop_order:
+                if serialized_len <= char_cap:
+                    break
+                payload.pop(key, None)
+                serialized_len = _sync_estimated_tokens()
 
     return payload
 

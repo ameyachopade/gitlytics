@@ -19,6 +19,7 @@ from gitlytics.intelligence._git_runner import (
     run_git_text,
     validate_repo_relative_path,
 )
+from gitlytics.intelligence.local_git import history_framing_nonce
 
 _MAX_TEST_FILES_SCANNED = 300
 _MAX_TEST_FILE_BYTES = 128 * 1024
@@ -229,7 +230,7 @@ def _compute_cochange(
     if not non_test_targets:
         return target_touches, pair_counts
 
-    marker = f"__GITLYTICS_COMMIT_{secrets.token_hex(16)}__"
+    marker = f"__GITLYTICS_COMMIT_{history_framing_nonce(repo_root)}__"
     raw = run_git_text(
         repo_root,
         [

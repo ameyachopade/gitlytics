@@ -103,14 +103,16 @@ def handle_explain_risk_command(args: Any) -> int:
     )
     report = {
         "view": "explain-risk",
-        "repo_name": ctx["repo_name"],
-        "branch": ctx["branch"],
-        "risk_level": ctx["risk_level"],
-        "target_files": ctx["target_files"],
-        "blockers": ctx["blockers"],
-        "reasons": ctx["reasons"],
-        "warnings": ctx["warnings"],
-        "suggested_test_commands": ctx["suggested_test_commands"],
+        "repo_name": ctx.get("repo_name") or root.name,
+        "branch": ctx.get("branch") or "",
+        "risk_level": ctx.get("risk_level") or "unknown",
+        "target_files": list(ctx.get("target_files") or []),
+        "blockers": list(ctx.get("blockers") or []),
+        "reasons": list(ctx.get("reasons") or []),
+        "warnings": list(ctx.get("warnings") or []),
+        "suggested_test_commands": list(ctx.get("suggested_test_commands") or []),
+        "truncated": bool(ctx.get("truncated", False)),
+        "budget_exceeded": bool(ctx.get("budget_exceeded", False)),
     }
     return _emit_view(report, args)
 
@@ -127,12 +129,14 @@ def handle_changes_command(args: Any) -> int:
     )
     report = {
         "view": "changes",
-        "repo_name": ctx["repo_name"],
-        "branch": ctx["branch"],
-        "target_files": ctx["target_files"],
-        "impacted_tests": ctx["impacted_tests"],
-        "suggested_test_commands": ctx["suggested_test_commands"],
-        "warnings": ctx["warnings"],
+        "repo_name": ctx.get("repo_name") or root.name,
+        "branch": ctx.get("branch") or "",
+        "target_files": list(ctx.get("target_files") or []),
+        "impacted_tests": list(ctx.get("impacted_tests") or []),
+        "suggested_test_commands": list(ctx.get("suggested_test_commands") or []),
+        "warnings": list(ctx.get("warnings") or []),
+        "truncated": bool(ctx.get("truncated", False)),
+        "budget_exceeded": bool(ctx.get("budget_exceeded", False)),
     }
     return _emit_view(report, args)
 

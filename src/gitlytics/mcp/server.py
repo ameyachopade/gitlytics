@@ -1068,6 +1068,7 @@ class LocalMcpServer:
                             base=arguments.get("base"),
                             head=arguments.get("head") or "HEAD",
                             expected_head_sha=arguments.get("expected_head_sha"),
+                            expected_base_sha=arguments.get("expected_base_sha"),
                             current_version=arguments.get("current_version"),
                             suggest_version=bool(arguments.get("suggest_version", False)),
                             channel=arguments.get("channel"),

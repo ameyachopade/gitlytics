@@ -1340,7 +1340,9 @@ def run_local_release_check(
     try:
         from .local_git import analyze_local_repo
 
-        local_report = analyze_local_repo(repo_root, days=90)
+        local_report = analyze_local_repo(
+            repo_root, days=90, include_diff_maintainability=False
+        )
         hotspot_map = {
             _normalize_path(str(h.get("file") or "")): h
             for h in (local_report.get("hotspots") or ())

@@ -8,7 +8,6 @@ import ast
 import json
 import math
 import posixpath
-import secrets
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -35,11 +34,11 @@ from gitlytics.intelligence.architecture import (
 from gitlytics.intelligence.classifier import classify_author, classify_file_bucket
 from gitlytics.intelligence.codeowners import detect_codeowners_drift, parse_codeowners
 from gitlytics.intelligence.local_git import (
-    _MAX_COMMITS_SCANNED,
     _has_head_commit,
     _normalize_numstat_path,
     _resolve_repo_root,
     analyze_local_repo,
+    framed_history_log_args,
 )
 from gitlytics.intelligence.models import NormalizedCommit, NormalizedFileChange
 
@@ -178,24 +177,12 @@ def _collect_local_commits(repo_root: Path, *, days: int) -> list[NormalizedComm
     if not _has_head_commit(repo_root):
         return []
 
-    nonce = secrets.token_hex(16)
-    commit_marker = f"---GITLYTICS-AUDIT-COMMIT-{nonce}---"
-    body_marker = f"---GITLYTICS-AUDIT-BODY-{nonce}---"
-    files_marker = f"---GITLYTICS-AUDIT-FILES-{nonce}---"
-
-    log_output = run_git_text(
-        repo_root,
-        [
-            "-c",
-            "core.quotepath=false",
-            "log",
-            f"--since={days}.days.ago",
-            f"--max-count={_MAX_COMMITS_SCANNED}",
-            "--no-merges",
-            f"--format={commit_marker}%n%H%x09%aN%x09%aE%x09%aI%x09%s%n{body_marker}%n%b%n{files_marker}",
-            "--numstat",
-        ],
+    # Reuse the same framed history argv as analyze_local_repo so a warm Git cache
+    # can satisfy audit without rescanning `git log` at the same HEAD.
+    log_args, commit_marker, body_marker, files_marker = framed_history_log_args(
+        repo_root, days=days
     )
+    log_output = run_git_text(repo_root, log_args)
 
     commits: list[NormalizedCommit] = []
     for block in log_output.split(commit_marker)[1:]:

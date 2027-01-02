@@ -174,7 +174,9 @@ def test_offline_agent_journey_end_to_end(tmp_path: Path, monkeypatch: pytest.Mo
     )
     assert tiny_context["truncated"] is True
     assert tiny_context["budget_exceeded"] is True
-    assert "mandatory_exceeds_char_cap" in tiny_context["omissions"]
+    tiny_serialized = json.dumps(tiny_context, separators=(",", ":"), default=str)
+    tiny_cap = int(tiny_context.get("char_cap") or 80)
+    assert len(tiny_serialized) <= tiny_cap
 
     # 4. Vault inspection and querying are strictly read-only, preserving gaps and flagging conflicts.
     inspection = inspect_vault(vault)

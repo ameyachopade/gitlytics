@@ -614,6 +614,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Previously reviewed head commit SHA; marks output outdated if resolved head differs.",
     )
     release_parser.add_argument(
+        "--expected-base-sha",
+        default=None,
+        help="Previously reviewed base commit SHA; marks output outdated if resolved base differs.",
+    )
+    release_parser.add_argument(
         "--require-ready",
         action="store_true",
         default=False,
@@ -816,24 +821,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # Offline pure-Git summary, context, and focused local views.
-    for view_name, view_help in (
-        ("context", "Build a bounded offline context packet for changed or specified files."),
-        ("explain-risk", "Explain offline risk signals, blockers, and suggested tests."),
-        ("changes", "Summarize changed files and impacted tests offline."),
-        ("hotspots", "List high-churn source hotspots offline."),
-        ("ownership", "Report bus factor and file ownership distribution offline."),
-        ("coupling", "Report temporally coupled file pairs offline."),
-        ("compare", "Compare revisions for release readiness and breaking symbols offline."),
-        ("summary", "Render a concise offline repository intelligence summary."),
-    ):
-        vp = subparsers.add_parser(view_name, help=view_help)
+    # Each command only accepts the flags it actually uses so unused options fail fast.
+    def _add_view_output_flags(vp: argparse.ArgumentParser) -> None:
         vp.add_argument("--path", default=".", help="Path to the local Git repository (default .).")
-        vp.add_argument("--staged", action="store_true", default=False, help="Inspect staged changes.")
-        vp.add_argument("--base-ref", default=None, help="Base Git revision for comparison.")
-        vp.add_argument("--head-ref", default="HEAD", help="Head Git revision for comparison.")
-        vp.add_argument("--file", "--files", dest="files", nargs="+", default=None, help="Explicit target file paths.")
-        vp.add_argument("--budget", type=int, default=4000, help="Estimated token budget cap (default 4000).")
-        vp.add_argument("--days", type=int, default=90, help="Lookback window in days (default 90).")
         vp.add_argument(
             "--output",
             choices=("text", "markdown", "json"),
@@ -841,6 +831,35 @@ def build_parser() -> argparse.ArgumentParser:
             help="Output format (default text).",
         )
         vp.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
+
+    def _add_context_flags(vp: argparse.ArgumentParser) -> None:
+        vp.add_argument("--staged", action="store_true", default=False, help="Inspect staged changes.")
+        vp.add_argument("--base-ref", default=None, help="Base Git revision for comparison.")
+        vp.add_argument("--file", "--files", dest="files", nargs="+", default=None, help="Explicit target file paths.")
+        vp.add_argument("--budget", type=int, default=4000, help="Estimated token budget cap (default 4000).")
+
+    def _add_days_flag(vp: argparse.ArgumentParser) -> None:
+        vp.add_argument("--days", type=int, default=90, help="Lookback window in days (default 90).")
+
+    for view_name, view_help, extra in (
+        ("context", "Build a bounded offline context packet for changed or specified files.", "context"),
+        ("explain-risk", "Explain offline risk signals, blockers, and suggested tests.", "context"),
+        ("changes", "Summarize changed files and impacted tests offline.", "context"),
+        ("hotspots", "List high-churn source hotspots offline.", "days"),
+        ("ownership", "Report bus factor and file ownership distribution offline.", "days"),
+        ("coupling", "Report temporally coupled file pairs offline.", "days"),
+        ("compare", "Compare revisions for release readiness and breaking symbols offline.", "compare"),
+        ("summary", "Render a concise offline repository intelligence summary.", "days"),
+    ):
+        vp = subparsers.add_parser(view_name, help=view_help)
+        _add_view_output_flags(vp)
+        if extra == "context":
+            _add_context_flags(vp)
+        elif extra == "days":
+            _add_days_flag(vp)
+        else:
+            vp.add_argument("--base-ref", default=None, help="Base Git revision for comparison.")
+            vp.add_argument("--head-ref", default="HEAD", help="Head Git revision for comparison.")
 
     # Explicit multi-repository workspace registry and offline analysis.
     ws_parser = subparsers.add_parser(

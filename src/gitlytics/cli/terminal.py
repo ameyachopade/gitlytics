@@ -68,6 +68,8 @@ def run_terminal_dashboard(
         allowed_root=repo_root,
         include_diff_maintainability=False,
     )
+    # Context rebuilds history through the same Git runner, so a warm HEAD cache
+    # avoids a second `git log` scan in this process.
     context = build_local_context(repo_root, budget=2000)
     traffic = (
         query_csv_vault(Path(data_dir).expanduser().resolve(), days=90, granularity="summary")
