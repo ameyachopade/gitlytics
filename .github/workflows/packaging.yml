@@ -43,7 +43,20 @@ jobs:
           whl = next(pathlib.Path("dist").glob("*.whl"))
           with zipfile.ZipFile(whl) as zf:
               names = zf.namelist()
+              assert "gitlytics/py.typed" in names, "missing py.typed in wheel"
+              assert "gitlytics/integrations/opencode/server.ts" in names, "missing OpenCode plugin template in wheel"
               assert "gitlytics/static/index.html" in names, "missing static/index.html in wheel"
+              forbidden = (
+                  "McpWorkspaceView",
+                  "SecurityWorkspaceView",
+                  "CodeGuardWorkspace",
+                  "TriageWorkspaceView",
+                  "ApiKeysSection",
+                  "OAuthConsentPage",
+                  "SupplyChainImpactTab",
+              )
+              leaked = [n for n in names if any(p.lower() in n.lower() for p in forbidden)]
+              assert not leaked, f"forbidden cloud chunks in wheel: {leaked}"
               entries = [
                   n for n in names
                   if n.startswith("gitlytics/static/assets/index-") and n.endswith(".js")

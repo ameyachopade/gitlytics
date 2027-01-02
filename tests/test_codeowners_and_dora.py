@@ -531,6 +531,63 @@ def test_pr_triage_edge_cases_closed_pr_skipped_and_empty_codeowners():
     assert "Missing Owner" not in ranked[1]["tags"]
 
 
+def test_rank_pr_triage_inbox_marks_missing_risk_unassessed():
+    now = datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
+    open_prs = [
+        {
+            "number": 10,
+            "state": "open",
+            "title": "PR with explicit low risk",
+            "author": "alice",
+            "created_at": _iso(now - timedelta(hours=8)),
+            "additions": 20,
+            "deletions": 5,
+        },
+        {
+            "number": 11,
+            "state": "open",
+            "title": "PR with no risk inputs",
+            "author": "bob",
+            "created_at": _iso(now - timedelta(hours=12)),
+            "additions": 20,
+            "deletions": 5,
+        },
+        {
+            "number": 12,
+            "state": "open",
+            "title": "PR with score-only medium risk",
+            "author": "carol",
+            "created_at": _iso(now - timedelta(hours=8)),
+            "additions": 20,
+            "deletions": 5,
+        },
+    ]
+
+    ranked = rank_pr_triage_inbox(
+        open_prs,
+        risk_by_pr={
+            10: {"risk_level": "low", "risk_score": 15},
+            12: {"risk_score": 55},
+        },
+        codeowner_rules=(),
+        now_utc=now,
+    )
+    by_num = {item["number"]: item for item in ranked}
+
+    assert by_num[10]["risk_assessed"] is True
+    assert by_num[10]["risk_level"] == "low"
+
+    assert by_num[12]["risk_assessed"] is True
+    assert by_num[12]["risk_level"] == "medium"
+
+    # Unassessed PR must never be coerced to "low", while preserving legacy weight 1.0 for sorting.
+    assert by_num[11]["risk_assessed"] is False
+    assert by_num[11]["risk_level"] == "unknown"
+    assert by_num[11]["risk_score"] is None
+    assert by_num[11]["risk_weight"] == 1.0
+    assert [item["number"] for item in ranked] == [12, 11, 10]
+
+
 def test_codeowners_and_dora_do_not_eagerly_import_pandas():
     import subprocess
     import sys

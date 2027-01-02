@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from gitlytics.intelligence.diff_metrics import analyze_local_diff_maintainability
-from gitlytics.intelligence.dora import compute_dora_metrics
+from gitlytics.intelligence.dora import compute_dora_metrics, compute_metric_delta_pp
 
 
 def _iso(dt: datetime) -> str:
@@ -390,3 +390,105 @@ def test_diff_maintainability_clean_code_has_zero_error_masking_and_duplication(
     metrics = analyze_local_diff_maintainability(repo_dir, days=30)
     assert metrics["error_masking_delta_pct"] == 0.0
     assert metrics["block_duplication_per_1k"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# DORA exact window coverage, source provenance, and percentage-point deltas
+# ---------------------------------------------------------------------------
+
+
+def test_compute_metric_delta_pp_returns_signed_pp_or_none_on_missing():
+    assert compute_metric_delta_pp(5.0, 3.0) == -2.0
+    assert compute_metric_delta_pp(5, 3) == -2
+    assert compute_metric_delta_pp(12.5, 15.0) == 2.5
+    assert compute_metric_delta_pp(None, 3.0) is None
+    assert compute_metric_delta_pp(5.0, None) is None
+    assert compute_metric_delta_pp(None, None) is None
+    assert compute_metric_delta_pp(float("nan"), 3.0) is None
+    assert compute_metric_delta_pp(5.0, float("inf")) is None
+
+
+def test_dora_requested_365_with_30_observed_days_is_incomplete_and_not_verified():
+    now = datetime(2026, 6, 30, 12, 0, 0, tzinfo=timezone.utc)
+    deployments = [
+        {
+            "environment": "production",
+            "head_sha": f"sha-{i}",
+            "status": "success",
+            "created_at": _iso(now - timedelta(days=i * 3)),
+        }
+        for i in range(1, 10)
+    ]
+
+    res = compute_dora_metrics(
+        deployments,
+        [],
+        [],
+        window_days=365,
+        now_utc=now,
+        observed_days=30,
+    )
+    assert res["requested_window"]["days"] == 365
+    assert res["actual_window"]["days"] == 30
+    assert res["coverage"] == "incomplete"
+    assert res["state"] != "verified"
+    assert res["state"] == "partial"
+    assert res["source"] == "production_deployments"
+
+    res_start = compute_dora_metrics(
+        deployments,
+        [],
+        [],
+        window_days=365,
+        now_utc=now,
+        observed_start_utc=now - timedelta(days=30),
+    )
+    assert res_start["coverage"] == "incomplete"
+    assert res_start["state"] != "verified"
+    assert res_start["actual_window"]["days"] == 30
+
+
+def test_dora_separates_production_evidence_from_fallbacks_and_rework_proxy():
+    now = datetime(2026, 6, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+    prod_res = compute_dora_metrics(
+        [{"environment": "production", "head_sha": "p1", "status": "success", "created_at": _iso(now - timedelta(days=2))}],
+        [],
+        [],
+        window_days=30,
+        now_utc=now,
+    )
+    assert prod_res["coverage"] == "complete"
+    assert prod_res["source"] == "production_deployments"
+    assert prod_res["state"] == "verified"
+    assert prod_res["evidence_classification"]["is_fallback"] is False
+    assert prod_res["evidence_classification"]["rework_method"] == "deployment_and_commit_rework_proxy"
+
+    staging_res = compute_dora_metrics(
+        [{"environment": "staging", "head_sha": "s1", "status": "success", "created_at": _iso(now - timedelta(days=2))}],
+        [],
+        [],
+        window_days=30,
+        now_utc=now,
+    )
+    assert staging_res["source"] == "all_deployments_fallback"
+    assert staging_res["state"] == "fallback"
+    assert staging_res["evidence_classification"]["is_fallback"] is True
+
+    release_res = compute_dora_metrics(
+        [],
+        [{"tag_name": "v1.0.0", "published_at": _iso(now - timedelta(days=2)), "draft": False}],
+        [],
+        window_days=30,
+        now_utc=now,
+    )
+    assert release_res["source"] == "github_releases_fallback"
+    assert release_res["state"] == "fallback"
+    assert release_res["evidence_classification"]["is_fallback"] is True
+
+    empty_res = compute_dora_metrics([], [], [], window_days=30, now_utc=now)
+    assert empty_res["coverage"] == "none"
+    assert empty_res["source"] == "none"
+    assert empty_res["state"] == "insufficient_data"
+    assert empty_res["actual_window"] is None
+    assert empty_res["requested_window"]["days"] == 30

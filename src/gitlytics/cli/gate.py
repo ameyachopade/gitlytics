@@ -84,8 +84,8 @@ def _run_git_bytes(
     )
 
 
-def _resolve_repo_root(cwd: str | Path = ".") -> Path:
-    base = Path(cwd).expanduser().resolve()
+def _resolve_repo_root(cwd: str | Path | None = ".") -> Path:
+    base = Path("." if cwd is None else cwd).expanduser().resolve()
     proc = _run_git_bytes(base, ["rev-parse", "--show-toplevel"])
     root_text = proc.stdout.decode("utf-8", errors="replace").strip()
     if not root_text:
@@ -902,7 +902,9 @@ def execute_gate(
 
 def run_gate(args) -> int:
     """CLI handler for `gitlytics gate`."""
+    repo_dir_arg = getattr(args, "path", None)
     exit_code, risk_payload, markdown = execute_gate(
+        repo_dir=repo_dir_arg,
         base_ref=getattr(args, "base_ref", None),
         head_ref=getattr(args, "head_ref", None),
         files=getattr(args, "files", None),

@@ -63,8 +63,8 @@ def test_pyproject_version_and_optional_extras_contract():
 
     data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     project = data["project"]
-    assert project["version"] == "0.15.0"
-    assert _version.__version__ == "0.15.0"
+    assert project["version"] == "0.16.0"
+    assert _version.__version__ == "0.16.0"
 
     base_deps = {_package_name(req) for req in project["dependencies"]}
     assert "pandas" not in base_deps
@@ -137,7 +137,7 @@ def test_core_and_cli_flows_succeed_with_pandas_and_numpy_blocked(tmp_path: Path
     )
     assert result.returncode == 0, result.stdout + "\n" + result.stderr
     payload = json.loads(result.stdout)
-    assert payload["version"] == "0.15.0"
+    assert payload["version"] == "0.16.0"
     assert payload["doctor_files"] == 1
     assert payload["report_has_md"] is True
     assert payload["analysis_repo"] == "sample-repo"
@@ -416,4 +416,48 @@ def test_top_level_lazy_export_read_csv_df():
 
     assert "read_csv_df" in gitlytics.__all__
     assert gitlytics.read_csv_df is read_csv_df
+
+
+def test_base_cli_commands_load_zero_heavy_modules(tmp_path: Path):
+    """--help, doctor --offline, and mcp list-tools must load zero heavy modules."""
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    probe = (
+        "import contextlib, io, json, sys\n"
+        "from gitlytics.cli.commands import main\n"
+        "heavy = ('pandas', 'numpy', 'fastapi', 'uvicorn')\n"
+        "def run_cmd(argv):\n"
+        "    buf = io.StringIO()\n"
+        "    with contextlib.redirect_stdout(buf):\n"
+        "        try:\n"
+        "            main(argv)\n"
+        "        except SystemExit as exc:\n"
+        "            assert exc.code in (0, None), f'{argv} exited {exc.code}'\n"
+        "    return buf.getvalue()\n"
+        "run_cmd(['--help'])\n"
+        "run_cmd(['doctor', '--offline', '--data-dir', sys.argv[1], '--json'])\n"
+        "out_mcp = run_cmd(['mcp', 'list-tools', '--json'])\n"
+        "assert json.loads(out_mcp)['count'] == 11\n"
+        "loaded = sorted(m for m in heavy if m in sys.modules)\n"
+        "print(json.dumps({'heavy_modules_loaded': loaded}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(vault_dir)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(SRC)},
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    heavy_modules_loaded = set(json.loads(proc.stdout)["heavy_modules_loaded"])
+    assert heavy_modules_loaded == set()
+
+
+def test_opencode_integration_template_declared_in_package_data():
+    """integrations/opencode/*.ts must be declared in pyproject.toml package-data."""
+    template = SRC / "gitlytics" / "integrations" / "opencode" / "server.ts"
+    assert template.is_file()
+    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    package_data = data["tool"]["setuptools"]["package-data"]["gitlytics"]
+    assert "integrations/opencode/*.ts" in package_data
 

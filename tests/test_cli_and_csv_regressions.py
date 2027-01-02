@@ -435,7 +435,7 @@ class TestLib07ServeDashboardKeepsEnvToken:
                 seen["token"] = os.environ.get("GITLYTICS_TOKEN")
 
             with patch("uvicorn.run", side_effect=_fake_run):
-                gitlytics.serve_dashboard(host="0.0.0.0", port=9999)
+                gitlytics.serve_dashboard(host="0.0.0.0", port=9999, public_bind=True)
 
         assert seen["token"] is None
         assert "dropped" in capsys.readouterr().out

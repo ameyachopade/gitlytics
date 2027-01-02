@@ -177,6 +177,23 @@ _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 
 def _cmd_dashboard(args, token: str | None) -> None:
     """Execute the `gitlytics dashboard` subcommand."""
+    if getattr(args, "terminal", False):
+        from pathlib import Path
+
+        from gitlytics.cli.terminal import run_terminal_dashboard
+
+        root = Path(getattr(args, "path", ".") or ".")
+        data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else None
+        code = run_terminal_dashboard(
+            root,
+            data_dir=data_dir,
+            interactive=bool(getattr(args, "interactive", False)),
+            no_color=bool(getattr(args, "no_color", False)),
+        )
+        if code:
+            sys.exit(code)
+        return
+
     host = args.host
     is_loopback = host in _LOOPBACK_HOSTS
     if not is_loopback and not args.public_bind:
@@ -201,6 +218,7 @@ def _cmd_dashboard(args, token: str | None) -> None:
             token=token,
             data_dir=args.data_dir,
             stream=sys.stderr,
+            public_bind=bool(args.public_bind),
         )
     except ImportError as exc:
         _err(f"❌ Error: {exc}")
@@ -380,7 +398,14 @@ def _cmd_doctor(args, token: str | None) -> None:
 
     from gitlytics.core.diagnostics import run_doctor
 
-    result = run_doctor(token=token, data_dir=args.data_dir)
+    result = run_doctor(
+        token=token,
+        data_dir=args.data_dir,
+        agents=bool(getattr(args, "agents", False)),
+        mcp=bool(getattr(args, "mcp", False)),
+        hooks=bool(getattr(args, "hooks", False)),
+        offline=bool(getattr(args, "offline", False)),
+    )
     if getattr(args, "as_json", False):
         print(json.dumps(result, indent=2))
     else:
@@ -458,21 +483,98 @@ def _cmd_release_check(args) -> None:
 
     from gitlytics.intelligence.release_readiness import run_local_release_check
 
+    since_tag = getattr(args, "since_tag", None)
+    base_ref = getattr(args, "base", None)
+    if since_tag and base_ref:
+        _err("Release check error: --since-tag and --base cannot be used together.")
+        sys.exit(2)
+
     try:
         result = run_local_release_check(
             repo_path=getattr(args, "path", ".") or ".",
-            since_tag=getattr(args, "since_tag", None),
+            since_tag=since_tag,
+            base=base_ref,
+            head=getattr(args, "head", "HEAD") or "HEAD",
+            expected_head_sha=getattr(args, "expected_head_sha", None),
+            expected_base_sha=getattr(args, "expected_base_sha", None),
         )
+        want_version = bool(getattr(args, "suggest_version", False))
+        changelog_fmt = getattr(args, "changelog", None)
+        if want_version or changelog_fmt:
+            from gitlytics.intelligence.release_notes import (
+                build_change_entries,
+                build_release_notes,
+                build_release_notes_json,
+                suggest_version,
+            )
+
+            changes = build_change_entries(result)
+            suggested_ver: str | None = None
+            if want_version:
+                version_info = suggest_version(
+                    getattr(args, "current_version", None),
+                    changes,
+                    channel=getattr(args, "channel", None),
+                )
+                result["version_suggestion"] = version_info
+                suggested_ver = version_info.get("version")
+            if changelog_fmt:
+                template = getattr(args, "template", "github") or "github"
+                result["changelog_template"] = template
+                if changelog_fmt == "json":
+                    result["changelog"] = build_release_notes_json(
+                        changes,
+                        template=template,
+                        coverage=result.get("coverage"),
+                        version=suggested_ver,
+                    )
+                else:
+                    result["changelog"] = build_release_notes(
+                        changes,
+                        template=template,
+                        coverage=result.get("coverage"),
+                        version=suggested_ver,
+                    )
     except (ValueError, RuntimeError, OSError) as exc:
         _err(f"Release check error: {exc}")
         sys.exit(2)
 
-    if getattr(args, "as_json", False):
+    if getattr(args, "as_json", False) or changelog_fmt == "json":
         print(json.dumps(result, indent=2))
     else:
-        print(result["release_notes_markdown"], end="")
+        evidence = result.get("evidence") or {}
+        coverage = result.get("coverage") or {}
+        if (
+            result.get("verdict") in ("insufficient_evidence", "outdated")
+            or coverage.get("status") == "partial"
+            or evidence.get("state") in ("partial", "unavailable", "stale")
+        ):
+            reasons = list(coverage.get("reasons") or ())
+            missing = list(evidence.get("required_missing") or result.get("missing_sources") or ())
+            detail_parts = []
+            if reasons:
+                detail_parts.append(f"coverage={', '.join(reasons)}")
+            if missing:
+                detail_parts.append(f"missing={', '.join(missing)}")
+            suffix = f" ({'; '.join(detail_parts)})" if detail_parts else ""
+            print(f"Limited evidence: {result.get('verdict', 'unknown').upper()}{suffix}\n")
 
-    if result.get("verdict") == "hold":
+        if changelog_fmt:
+            print(result["changelog"], end="")
+        else:
+            print(result["release_notes_markdown"], end="")
+
+        if want_version:
+            info = result["version_suggestion"]
+            if info.get("ambiguous"):
+                print(f"\nSuggested version: unavailable ({info['reason']})")
+            else:
+                print(f"\nSuggested version: {info['version']} ({info['bump']}) - {info['reason']}")
+
+    if getattr(args, "require_ready", False):
+        if result.get("verdict") != "ready":
+            sys.exit(1)
+    elif result.get("verdict") in ("hold", "outdated"):
         sys.exit(1)
 
 
@@ -761,7 +863,67 @@ def main(argv=None) -> None:
         from .agent_setup import run_setup
 
         sys.exit(run_setup(args))
+    elif args.command == "init":
+        from .onboarding import handle_init_command
+
+        code = handle_init_command(args)
+        if code:
+            sys.exit(code)
+    elif args.command in (
+        "context",
+        "explain-risk",
+        "changes",
+        "hotspots",
+        "ownership",
+        "coupling",
+        "compare",
+        "summary",
+    ):
+        from . import local_views
+
+        handler_map = {
+            "context": local_views.handle_context_command,
+            "explain-risk": local_views.handle_explain_risk_command,
+            "changes": local_views.handle_changes_command,
+            "hotspots": local_views.handle_hotspots_command,
+            "ownership": local_views.handle_ownership_command,
+            "coupling": local_views.handle_coupling_command,
+            "compare": local_views.handle_compare_command,
+            "summary": local_views.handle_summary_command,
+        }
+        try:
+            code = handler_map[args.command](args)
+        except (ValueError, RuntimeError, OSError) as exc:
+            _err(f"Error: {exc}")
+            sys.exit(2)
+        if code:
+            sys.exit(code)
+    elif args.command == "workspace":
+        from .workspace import handle_workspace_command
+
+        try:
+            code = handle_workspace_command(args)
+        except (ValueError, RuntimeError, OSError) as exc:
+            _err(f"Workspace error: {exc}")
+            sys.exit(2)
+        if code:
+            sys.exit(code)
+    elif args.command == "vault":
+        from .vault import handle_vault_command
+
+        code = handle_vault_command(args)
+        if code:
+            sys.exit(code)
     elif args.command == "mcp":
+        mcp_action = getattr(args, "mcp_action", None)
+        if mcp_action:
+            from gitlytics.mcp.diagnostics import handle_mcp_diagnostic_command
+
+            code = handle_mcp_diagnostic_command(mcp_action, args)
+            if code:
+                sys.exit(code)
+            return
+
         from gitlytics.mcp.server import run_stdio_server
 
         try:
@@ -777,7 +939,7 @@ def main(argv=None) -> None:
             _err(f"Error: {exc}")
             sys.exit(2)
 
-    if args.command not in ("mcp", "setup", "install-mcp", "hook"):
+    if args.command not in ("mcp", "setup", "install-mcp", "init", "hook"):
         from .agent_setup import maybe_print_hint
 
         maybe_print_hint(

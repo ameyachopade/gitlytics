@@ -173,9 +173,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    # Dashboard subcommand for serving the bundled local React UI.
+    # Dashboard subcommand for serving the bundled local React UI or offline terminal view.
     dash_parser = subparsers.add_parser(
-        "dashboard", help="Serve the local React dashboard."
+        "dashboard", help="Serve the local React dashboard or render the offline terminal view."
     )
     dash_parser.add_argument(
         "--host", default="127.0.0.1", help="Host IP (default 127.0.0.1)."
@@ -190,6 +190,29 @@ def build_parser() -> argparse.ArgumentParser:
         "-t", "--token", help="GitHub token for headless TV display."
     )
     dash_parser.add_argument("--data-dir", help="Inject historical CSV database.")
+    dash_parser.add_argument(
+        "--path",
+        default=".",
+        help="Repository path for --terminal mode (default current directory).",
+    )
+    dash_parser.add_argument(
+        "--terminal",
+        action="store_true",
+        default=False,
+        help="Render an offline terminal dashboard instead of starting the web server.",
+    )
+    dash_parser.add_argument(
+        "--interactive",
+        action="store_true",
+        default=False,
+        help="Enable optional interactive terminal UI when --terminal is used in a TTY.",
+    )
+    dash_parser.add_argument(
+        "--no-color",
+        action="store_true",
+        default=False,
+        help="Disable ANSI color output in --terminal mode.",
+    )
 
     # Stars subcommand for sampled cumulative star history.
     stars_parser = subparsers.add_parser(
@@ -204,16 +227,40 @@ def build_parser() -> argparse.ArgumentParser:
     )
     stars_parser.add_argument("-t", "--token", help="GitHub Personal Access Token.")
 
-    # Doctor subcommand for token, scope, rate-limit, and CSV archive diagnostics.
+    # Doctor subcommand for token, scope, rate-limit, agent, MCP, hook, and CSV archive diagnostics.
     doctor_parser = subparsers.add_parser(
         "doctor",
-        help="Diagnose GitHub token scopes, rate-limit headroom, and CSV vault retention health.",
+        help="Diagnose GitHub token scopes, rate-limit headroom, coding-agent setup, and CSV vault health.",
     )
     doctor_parser.add_argument("-t", "--token", help="GitHub Personal Access Token.")
     doctor_parser.add_argument(
         "--data-dir",
         default="./data",
         help="Directory containing local traffic_*.csv archives (default ./data).",
+    )
+    doctor_parser.add_argument(
+        "--agents",
+        action="store_true",
+        default=False,
+        help="Include coding-agent MCP configuration diagnostics.",
+    )
+    doctor_parser.add_argument(
+        "--mcp",
+        action="store_true",
+        default=False,
+        help="Include local stdio MCP handshake diagnostics.",
+    )
+    doctor_parser.add_argument(
+        "--hooks",
+        action="store_true",
+        default=False,
+        help="Include coding-agent hook installation diagnostics.",
+    )
+    doctor_parser.add_argument(
+        "--offline",
+        action="store_true",
+        default=False,
+        help="Run strictly offline without contacting the GitHub API.",
     )
     doctor_parser.add_argument(
         "--json",
@@ -482,12 +529,24 @@ def build_parser() -> argparse.ArgumentParser:
     # Local stdio MCP server subcommand (privacy-first offline CSV vault + SDK).
     mcp_parser = subparsers.add_parser(
         "mcp",
-        help="Start the local Gitlytics MCP server over stdio.",
+        help="Start the local Gitlytics MCP server over stdio or run offline MCP diagnostics.",
+    )
+    mcp_parser.add_argument(
+        "mcp_action",
+        nargs="?",
+        choices=("check", "list-tools", "capabilities", "diagnose"),
+        default=None,
+        help="Optional diagnostic action (omit to launch the stdio MCP server).",
     )
     mcp_parser.add_argument(
         "--data-dir",
         default="./data",
         help="Directory containing local traffic_*.csv archives (default ./data).",
+    )
+    mcp_parser.add_argument(
+        "--allowed-root",
+        default=None,
+        help="Optional canonical workspace root for local MCP file/Git operations.",
     )
     mcp_parser.add_argument(
         "--api-base",
@@ -522,6 +581,12 @@ def build_parser() -> argparse.ArgumentParser:
             "(overrides GITLYTICS_MCP_EXCLUDE_TOOLS; wins over --toolsets)."
         ),
     )
+    mcp_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON output for diagnostic actions.",
+    )
 
     # Pre-release readiness gate and exported-symbol breaking-change check.
     release_parser = subparsers.add_parser(
@@ -532,6 +597,63 @@ def build_parser() -> argparse.ArgumentParser:
         "--since-tag",
         default=None,
         help="Base Git tag or ref to diff against HEAD (auto-detects latest tag if omitted).",
+    )
+    release_parser.add_argument(
+        "--base",
+        default=None,
+        help="Base Git tag, branch, or commit ref to compare against --head (cannot be combined with --since-tag).",
+    )
+    release_parser.add_argument(
+        "--head",
+        default="HEAD",
+        help="Head Git tag, branch, or commit ref to inspect (default HEAD).",
+    )
+    release_parser.add_argument(
+        "--expected-head-sha",
+        default=None,
+        help="Previously reviewed head commit SHA; marks output outdated if resolved head differs.",
+    )
+    release_parser.add_argument(
+        "--expected-base-sha",
+        default=None,
+        help="Previously reviewed base commit SHA; marks output outdated if resolved base differs.",
+    )
+    release_parser.add_argument(
+        "--require-ready",
+        action="store_true",
+        default=False,
+        help="Exit with code 1 for any non-ready verdict (caution, hold, insufficient_evidence, or outdated).",
+    )
+    release_parser.add_argument(
+        "--suggest-version",
+        action="store_true",
+        default=False,
+        help="Suggest next SemVer version from detected changes without modifying files.",
+    )
+    release_parser.add_argument(
+        "--current-version",
+        default=None,
+        help="Current SemVer version string used with --suggest-version.",
+    )
+    release_parser.add_argument(
+        "--channel",
+        choices=("alpha", "beta", "rc"),
+        default=None,
+        help="Optional prerelease channel for --suggest-version.",
+    )
+    release_parser.add_argument(
+        "--changelog",
+        nargs="?",
+        const="md",
+        choices=("md", "markdown", "json"),
+        default=None,
+        help="Render redacted release notes draft in Markdown (default) or JSON.",
+    )
+    release_parser.add_argument(
+        "--template",
+        choices=("developer", "end_user", "github", "security", "engineering", "migration"),
+        default="github",
+        help="Template used with --changelog (default github).",
     )
     release_parser.add_argument(
         "--path",
@@ -637,5 +759,153 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Remove exact Gitlytics MCP entries created by setup.",
     )
+
+    # Reversible digest-verified coding-agent onboarding (`gitlytics init`).
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Preview and apply reversible, digest-verified coding-agent MCP setup.",
+    )
+    init_parser.add_argument(
+        "--agent",
+        default="cursor",
+        help="Target coding agent name (or comma-separated list, or 'all').",
+    )
+    init_parser.add_argument(
+        "--scope",
+        choices=("project", "user"),
+        default="project",
+        help="Write project-local config or user home config (default: project).",
+    )
+    init_parser.add_argument(
+        "--mode",
+        choices=("local", "cloud"),
+        default="local",
+        help="Configure local stdio MCP or hosted Cloud MCP (default: local).",
+    )
+    init_parser.add_argument(
+        "--data-dir",
+        default="./data",
+        help="Data directory for --mode local (default: ./data).",
+    )
+    init_parser.add_argument(
+        "--toolset",
+        choices=("core", "security", "triage", "showcase", "docs"),
+        default=None,
+        help="Optional Cloud MCP toolset endpoint.",
+    )
+    init_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview setup diff without modifying any files.",
+    )
+    init_parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Never prompt for confirmation (requires --apply to write files).",
+    )
+    init_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply the verified setup plan atomically.",
+    )
+    init_parser.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Remove exact managed Gitlytics entries instead of adding them.",
+    )
+    init_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+
+    # Offline pure-Git summary, context, and focused local views.
+    # Each command only accepts the flags it actually uses so unused options fail fast.
+    def _add_view_output_flags(vp: argparse.ArgumentParser) -> None:
+        vp.add_argument("--path", default=".", help="Path to the local Git repository (default .).")
+        vp.add_argument(
+            "--output",
+            choices=("text", "markdown", "json"),
+            default="text",
+            help="Output format (default text).",
+        )
+        vp.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
+
+    def _add_context_flags(vp: argparse.ArgumentParser) -> None:
+        vp.add_argument("--staged", action="store_true", default=False, help="Inspect staged changes.")
+        vp.add_argument("--base-ref", default=None, help="Base Git revision for comparison.")
+        vp.add_argument("--file", "--files", dest="files", nargs="+", default=None, help="Explicit target file paths.")
+        vp.add_argument("--budget", type=int, default=4000, help="Estimated token budget cap (default 4000).")
+
+    def _add_days_flag(vp: argparse.ArgumentParser) -> None:
+        vp.add_argument("--days", type=int, default=90, help="Lookback window in days (default 90).")
+
+    for view_name, view_help, extra in (
+        ("context", "Build a bounded offline context packet for changed or specified files.", "context"),
+        ("explain-risk", "Explain offline risk signals, blockers, and suggested tests.", "context"),
+        ("changes", "Summarize changed files and impacted tests offline.", "context"),
+        ("hotspots", "List high-churn source hotspots offline.", "days"),
+        ("ownership", "Report bus factor and file ownership distribution offline.", "days"),
+        ("coupling", "Report temporally coupled file pairs offline.", "days"),
+        ("compare", "Compare revisions for release readiness and breaking symbols offline.", "compare"),
+        ("summary", "Render a concise offline repository intelligence summary.", "days"),
+    ):
+        vp = subparsers.add_parser(view_name, help=view_help)
+        _add_view_output_flags(vp)
+        if extra == "context":
+            _add_context_flags(vp)
+        elif extra == "days":
+            _add_days_flag(vp)
+        else:
+            vp.add_argument("--base-ref", default=None, help="Base Git revision for comparison.")
+            vp.add_argument("--head-ref", default="HEAD", help="Head Git revision for comparison.")
+
+    # Explicit multi-repository workspace registry and offline analysis.
+    ws_parser = subparsers.add_parser(
+        "workspace",
+        help="Register and analyze explicit local repository roots offline.",
+    )
+    ws_sub = ws_parser.add_subparsers(dest="workspace_action", required=True, help="Workspace actions")
+    for ws_act, ws_help in (
+        ("init", "Preview or write a workspace registry file with explicit repository roots."),
+        ("list", "List registered repository roots."),
+        ("analyze", "Analyze registered repository roots offline."),
+        ("report", "Generate an offline multi-repository summary report."),
+    ):
+        wp = ws_sub.add_parser(ws_act, help=ws_help)
+        wp.add_argument("--config", default=".gitlytics-workspace.json", help="Workspace config file path.")
+        wp.add_argument("--root", "--roots", "--repos", dest="repos", nargs="+", default=None, help="Explicit repository roots.")
+        wp.add_argument("--days", type=int, default=30, help="Lookback window in days (default 30).")
+        wp.add_argument("--data-dir", default=None, help="Optional CSV traffic vault directory.")
+        wp.add_argument("--dry-run", action="store_true", default=False, help="Preview without writing.")
+        wp.add_argument("--apply", action="store_true", default=False, help="Write workspace config.")
+        wp.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
+
+    # Offline CSV vault inspection, backup, restore, repair, and migration.
+    vault_parser = subparsers.add_parser(
+        "vault",
+        help="Inspect, back up, restore, import, export, repair, or migrate local CSV traffic vaults.",
+    )
+    vault_sub = vault_parser.add_subparsers(dest="vault_command", required=True, help="Vault actions")
+    for v_act, v_help in (
+        ("status", "Inspect vault files, schemas, missing dates, duplicates, and conflicts."),
+        ("verify", "Verify vault integrity and exit 2 if attention is needed."),
+        ("backup", "Create a checksum-verified backup of the CSV vault (preview by default)."),
+        ("restore", "Restore a CSV vault from a manifest-verified backup (preview by default)."),
+        ("import", "Import CSV archives from an explicit source directory (preview by default)."),
+        ("export", "Export verified CSV archives to an explicit destination (preview by default)."),
+        ("repair", "Plan or apply safe duplicate/schema repair with pre-mutation backup."),
+        ("migrate", "Upgrade legacy CSV headers to canonical headers (preview by default)."),
+    ):
+        vsub = vault_sub.add_parser(v_act, help=v_help)
+        vsub.add_argument("--data-dir", default="./data", help="CSV vault directory (default ./data).")
+        vsub.add_argument("--source", default=None, help="Explicit source directory.")
+        vsub.add_argument("--dest", "--destination", dest="destination", default=None, help="Explicit destination directory.")
+        vsub.add_argument("--backup", default=None, help="Explicit backup directory.")
+        vsub.add_argument("--plan-digest", default=None, help="Verified plan digest for `vault repair --apply`.")
+        vsub.add_argument("--dry-run", action="store_true", default=False, help="Preview without mutating files.")
+        vsub.add_argument("--apply", action="store_true", default=False, help="Apply mutating operation.")
+        vsub.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
 
     return parser

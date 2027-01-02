@@ -10,8 +10,10 @@ working agreements, deterministic recommendations, and coding-agent fix prompts.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import secrets
 import subprocess
 from collections import Counter
 from datetime import datetime, timezone
@@ -65,6 +67,34 @@ def _normalize_numstat_path(raw_path: str) -> str:
 def _run_git(repo_dir: Path, args: list[str]) -> str:
     """Execute a read-only git command safely without invoking a shell."""
     return run_git_text(repo_dir, args, timeout=_GIT_TIMEOUT_SECONDS)
+
+
+_PROCESS_FRAMING_NONCE = secrets.token_hex(16)
+
+
+def history_framing_nonce(repo_dir: Path | None = None) -> str:
+    """Return a per-process unpredictable nonce so repeated history scans share Git argv and cache hits."""
+    del repo_dir
+    return _PROCESS_FRAMING_NONCE
+
+
+def framed_history_log_args(repo_dir: Path, *, days: int) -> tuple[list[str], str, str, str]:
+    """Build the shared `git log` argv and framing markers for local history scans."""
+    nonce = history_framing_nonce(repo_dir)
+    commit_marker = f"{_COMMIT_MARKER}{nonce}---"
+    body_marker = f"{_BODY_MARKER}{nonce}---"
+    files_marker = f"{_FILES_MARKER}{nonce}---"
+    args = [
+        "-c",
+        "core.quotepath=false",
+        "log",
+        f"--since={days}.days.ago",
+        f"--max-count={_MAX_COMMITS_SCANNED}",
+        "--no-merges",
+        f"--format={commit_marker}%n%H%x09%aN%x09%aE%x09%aI%x09%s%n{body_marker}%n%b%n{files_marker}",
+        "--numstat",
+    ]
+    return args, commit_marker, body_marker, files_marker
 
 
 def _has_head_commit(repo_dir: Path) -> bool:
@@ -269,28 +299,13 @@ def analyze_local_repo(
     except (ValueError, RuntimeError):
         is_shallow = False
 
-    import secrets
-
-    nonce = secrets.token_hex(16)
-    commit_marker = f"{_COMMIT_MARKER}{nonce}---"
-    body_marker = f"{_BODY_MARKER}{nonce}---"
-    files_marker = f"{_FILES_MARKER}{nonce}---"
+    log_args, commit_marker, body_marker, files_marker = framed_history_log_args(
+        toplevel, days=safe_days
+    )
 
     log_output = ""
     if _has_head_commit(toplevel):
-        log_output = _run_git(
-            toplevel,
-            [
-                "-c",
-                "core.quotepath=false",
-                "log",
-                f"--since={safe_days}.days.ago",
-                f"--max-count={_MAX_COMMITS_SCANNED}",
-                "--no-merges",
-                f"--format={commit_marker}%n%H%x09%aN%x09%aE%x09%aI%x09%s%n{body_marker}%n%b%n{files_marker}",
-                "--numstat",
-            ],
-        )
+        log_output = _run_git(toplevel, log_args)
 
     author_counter: Counter[str] = Counter()
     week_counter: Counter[str] = Counter()

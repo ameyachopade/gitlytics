@@ -18,9 +18,11 @@ from gitlytics.intelligence.scoring import calibrate_confidence
 
 from .schemas import (
     VALID_BUCKET_FILTERS,
+    VALID_LOCAL_ANALYZE_ACTIONS,
     VALID_PROFILE_MODES,
     VALID_RESPONSE_FORMATS,
     LocalMcpToolError,
+    format_result,
 )
 
 _MAX_RESOURCE_BYTES = 64 * 1024
@@ -109,6 +111,12 @@ def local_analyze_repo(
     bucket_filter: str = "source_code",
     profile_mode: str = "auto",
     response_format: str = "concise",
+    action: str = "analyze",
+    base_ref: Optional[str] = None,
+    head_ref: str = "HEAD",
+    budget: Optional[int] = None,
+    fields: Optional[Sequence[str]] = None,
+    roots: Optional[Sequence[str]] = None,
     allowed_root: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Run offline Git intelligence or pre-edit behavioral risk gate with compact meta envelope."""
@@ -132,6 +140,13 @@ def local_analyze_repo(
             code="invalid_arguments",
         )
 
+    clean_action = (action or "analyze").strip().lower()
+    if clean_action not in VALID_LOCAL_ANALYZE_ACTIONS:
+        raise LocalMcpToolError(
+            f"action must be one of {list(VALID_LOCAL_ANALYZE_ACTIONS)}.",
+            code="invalid_arguments",
+        )
+
     clean_bucket = (bucket_filter or "source_code").strip().lower()
     if clean_bucket not in VALID_BUCKET_FILTERS:
         raise ValueError(f"bucket_filter must be one of {list(VALID_BUCKET_FILTERS)}.")
@@ -146,6 +161,106 @@ def local_analyze_repo(
         raise ValueError(f"response_format must be one of {list(VALID_RESPONSE_FORMATS)}.")
 
     resolved_root = _resolve_allowed_root(allowed_root)
+    budget_chars: Optional[int] = None
+    if budget is not None:
+        if isinstance(budget, bool) or not isinstance(budget, int):
+            raise LocalMcpToolError(
+                "budget must be a positive integer token count.",
+                code="invalid_arguments",
+            )
+        if budget <= 0:
+            raise LocalMcpToolError(
+                "Response budget must be a positive integer.",
+                code="response_budget_exceeded",
+            )
+        budget_chars = 4 * budget
+
+    if clean_action == "context":
+        repo_dir, _ = _resolve_contained_dir(path or ".", resolved_root)
+        from gitlytics.intelligence.context import build_local_context
+
+        ctx = build_local_context(
+            repo_dir,
+            files=tuple(files or ()),
+            staged=bool(staged),
+            base_ref=base_ref,
+            budget=int(budget or 4000),
+        )
+        ctx["meta"] = {
+            "source": "local_git",
+            "window_days": 90,
+            "response_format": clean_format,
+            "truncated": bool(ctx.get("truncated", False)),
+        }
+        return format_result(
+            ctx,
+            profile=clean_format,
+            budget=budget_chars,
+            fields=tuple(fields or ()),
+        )
+
+    if clean_action == "ownership":
+        repo_dir, _ = _resolve_contained_dir(path or ".", resolved_root)
+        report = analyze_local_repo(
+            repo_dir,
+            days=int(days),
+            allowed_root=resolved_root,
+            bucket_filter=clean_bucket,
+            profile_override=profile_override,
+            include_diff_maintainability=False,
+        )
+        payload = {
+            "repo_name": report["repo_name"],
+            "branch": report["branch"],
+            "days": report["days"],
+            "bus_factor": report.get("bus_factor"),
+            "ownership": report.get("ownership") or {},
+            "meta": {
+                "source": "local_git",
+                "window_days": int(days),
+                "response_format": clean_format,
+                "truncated": bool((report.get("coverage") or {}).get("truncated", False)),
+            },
+        }
+        return format_result(payload, profile=clean_format, budget=budget_chars, fields=tuple(fields or ()))
+
+    if clean_action == "compare":
+        repo_dir, _ = _resolve_contained_dir(path or ".", resolved_root)
+        from gitlytics.intelligence.release_readiness import run_local_release_check
+
+        rel = run_local_release_check(repo_dir, base=base_ref, head=head_ref or "HEAD")
+        payload = {
+            "repo_name": repo_dir.name,
+            "base_ref": rel.get("base_ref"),
+            "head_ref": rel.get("head_ref"),
+            "verdict": rel.get("verdict"),
+            "breaking_symbol_count": rel.get("breaking_symbol_count", 0),
+            "changed_files_count": rel.get("changed_files_count", 0),
+            "summary": rel.get("summary", ""),
+            "meta": {
+                "source": "local_git",
+                "response_format": clean_format,
+                "truncated": bool((rel.get("coverage") or {}).get("truncated", False)),
+            },
+        }
+        return format_result(payload, profile=clean_format, budget=budget_chars, fields=tuple(fields or ()))
+
+    if clean_action == "workspace_summary":
+        candidate_paths = list(roots) if roots else [path or "."]
+        contained_roots: list[Path] = []
+        for raw_p in candidate_paths:
+            cdir, _ = _resolve_contained_dir(raw_p, resolved_root)
+            contained_roots.append(cdir)
+        from gitlytics.cli.workspace import analyze_workspace
+
+        ws = analyze_workspace(tuple(contained_roots), days=int(days))
+        ws["meta"] = {
+            "source": "local_git",
+            "window_days": int(days),
+            "response_format": clean_format,
+            "truncated": False,
+        }
+        return format_result(ws, profile=clean_format, budget=budget_chars, fields=tuple(fields or ()))
 
     explicit_files = [str(f).strip() for f in (files or ()) if str(f).strip()]
     risk_mode = bool(explicit_files or staged)
@@ -199,25 +314,28 @@ def local_analyze_repo(
             coverage=coverage,
         )
         if clean_format == "concise":
-            return {
+            payload = {
                 "repo_name": report["repo_name"],
                 "branch": report["branch"],
                 **risk_result.to_concise_dict(),
                 "meta": meta_envelope,
             }
-        return {
-            "repo_name": report["repo_name"],
-            "branch": report["branch"],
-            "profile_mode": report["profile_mode"],
-            **risk_result.to_dict(),
-            "meta": meta_envelope,
-        }
+        else:
+            payload = {
+                "repo_name": report["repo_name"],
+                "branch": report["branch"],
+                "profile_mode": report["profile_mode"],
+                **risk_result.to_dict(),
+                "meta": meta_envelope,
+            }
+        return format_result(payload, profile=clean_format, budget=budget_chars, fields=tuple(fields or ()))
 
     if clean_format == "detailed":
-        return {
+        payload = {
             **report,
             "meta": meta_envelope,
         }
+        return format_result(payload, profile=clean_format, budget=budget_chars, fields=tuple(fields or ()))
 
     rework_full = report.get("rework_14d") or {}
     rework_summary = {
@@ -227,7 +345,7 @@ def local_analyze_repo(
         "rework_touches": rework_full.get("rework_touches", 0),
         "total_touches": rework_full.get("total_touches", 0),
     }
-    return {
+    payload = {
         "path": report["path"],
         "repo_name": report["repo_name"],
         "branch": report["branch"],
@@ -247,6 +365,7 @@ def local_analyze_repo(
         "agent_prompt": report["agent_prompt"],
         "meta": meta_envelope,
     }
+    return format_result(payload, profile=clean_format, budget=budget_chars, fields=tuple(fields or ()))
 
 
 def local_gate_check(
@@ -291,6 +410,15 @@ def local_release_check(
     *,
     path: str = ".",
     since_tag: Optional[str] = None,
+    base: Optional[str] = None,
+    head: str = "HEAD",
+    expected_base_sha: Optional[str] = None,
+    expected_head_sha: Optional[str] = None,
+    current_version: Optional[str] = None,
+    suggest_version: bool = False,
+    channel: Optional[str] = None,
+    changelog_template: Optional[str] = None,
+    exclusions: Optional[Sequence[str]] = None,
     allowed_root: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Run read-only pure-Git release readiness and breaking-symbol check within allowed_root."""
@@ -300,14 +428,44 @@ def local_release_check(
     from gitlytics.intelligence.release_readiness import run_local_release_check
 
     result = run_local_release_check(
-        repo_path=repo_root,
+        repo_root,
         since_tag=since_tag,
+        base=base,
+        head=head,
+        expected_base_sha=expected_base_sha,
+        expected_head_sha=expected_head_sha,
     )
+    if suggest_version or changelog_template:
+        from gitlytics.intelligence.release_notes import (
+            build_change_entries,
+            build_release_notes,
+            suggest_version as compute_version_suggestion,
+        )
+
+        changes = build_change_entries(result)
+        suggested_ver: Optional[str] = None
+        if suggest_version:
+            version_info = compute_version_suggestion(
+                current_version,
+                changes,
+                channel=channel,
+            )
+            result["version_suggestion"] = version_info
+            suggested_ver = version_info.get("version")
+        if changelog_template:
+            result["changelog_template"] = changelog_template
+            result["changelog"] = build_release_notes(
+                changes,
+                template=changelog_template,
+                exclusions=exclusions,
+                coverage=result.get("coverage"),
+                version=suggested_ver,
+            )
     return {
         **result,
         "meta": {
             "source": "local_release_check",
-            "truncated": False,
+            "truncated": bool((result.get("coverage") or {}).get("truncated", False)),
         },
     }
 

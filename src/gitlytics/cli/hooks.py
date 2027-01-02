@@ -208,11 +208,12 @@ def _install_single_agent(
         status = "added"
 
     if dry_run:
+        verb = "add" if status == "added" else "update" if status == "updated" else status
         return {
             "agent": agent,
             "status": status,
             "path": str(config_path),
-            "detail": f"[dry-run] Would {status} Gitlytics hook in {config_path}.",
+            "detail": f"[dry-run] Would {verb} Gitlytics hook in {config_path}.",
         }
 
     _backup_once(config_path)
@@ -438,10 +439,12 @@ def run_hook_check(
     stdin_text: str | None = None,
     blocking: bool = False,
     budget_ms: float = 250.0,
+    skip_reason: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Evaluate bounded offline pre-edit risk warnings and return (exit_code, json_payload)."""
     start = time.monotonic()
     deadline = start + (max(10.0, float(budget_ms)) / 1000.0)
+    clean_skip_reason = (skip_reason or "").strip() or None
 
     def _finish(
         status: str,
@@ -451,6 +454,8 @@ def run_hook_check(
         warnings: list[dict[str, Any]] | None = None,
         should_block: bool = False,
         summary: str = "",
+        skip_denied: bool = False,
+        incomplete: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         elapsed_ms = round((time.monotonic() - start) * 1000.0, 2)
         exit_code = 2 if (blocking and should_block) else 0
@@ -464,6 +469,9 @@ def run_hook_check(
             "warnings": warnings or [],
             "risk_level": risk_level,
             "summary": summary,
+            "incomplete": bool(incomplete or status == "incomplete"),
+            "skip_reason": clean_skip_reason,
+            "skip_denied": bool(skip_denied),
         }
         return exit_code, payload
 
@@ -502,22 +510,55 @@ def run_hook_check(
             checked_files.append(sanitized)
 
     had_explicit_inputs = bool(raw_candidates)
-    if not checked_files and not had_explicit_inputs and _remaining_timeout(deadline) > 0.0:
-        staged_out = _run_git(
+
+    # Single staged diff call serves both implicit target-file discovery and test-deletion checks.
+    staged_diff_out: str | None = None
+    if _remaining_timeout(deadline) > 0.0:
+        staged_diff_out = _run_git(
             repo_root,
-            ["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACDMR", "--"],
+            ["-c", "core.quotepath=false", "diff", "--cached", "--name-status", "-z", "--"],
             timeout_s=_remaining_timeout(deadline),
         )
-        if staged_out:
-            for chunk in staged_out.split("\x00"):
-                sanitized = _sanitize_repo_file(chunk, repo_root)
-                if sanitized and sanitized not in seen_files:
-                    seen_files.add(sanitized)
-                    checked_files.append(sanitized)
+
+    deletion_check_completed = staged_diff_out is not None
+    staged_changed: list[str] = []
+    deleted_tests: list[str] = []
+    if staged_diff_out:
+        tokens = staged_diff_out.split("\x00")
+        idx = 0
+        total_tokens = len(tokens)
+        while idx < total_tokens:
+            status = tokens[idx]
+            if not status:
+                idx += 1
+                continue
+            code = status[0]
+            if code in ("R", "C"):
+                if idx + 2 < total_tokens:
+                    norm = _sanitize_repo_file(tokens[idx + 2], repo_root)
+                    if norm:
+                        staged_changed.append(norm)
+                idx += 3
+            else:
+                if idx + 1 < total_tokens:
+                    norm = _sanitize_repo_file(tokens[idx + 1], repo_root)
+                    if norm:
+                        if code == "D" and _is_test_path(norm):
+                            deleted_tests.append(norm)
+                        if code in ("A", "C", "D", "M", "R"):
+                            staged_changed.append(norm)
+                idx += 2
+
+    if not checked_files and not had_explicit_inputs:
+        for norm in staged_changed:
+            if norm not in seen_files:
+                seen_files.add(norm)
+                checked_files.append(norm)
 
     warnings: list[dict[str, Any]] = []
     highest_rank = _SEVERITY_RANK["low"]
     should_block = False
+    mandatory_triggered = False
     result_status = "ok"
 
     # 1. Local .gitlytics.yml / .gitlytics.yaml rule evaluation.
@@ -528,58 +569,56 @@ def run_hook_check(
         if not matched:
             continue
         sev = str(rule.severity or "medium").lower()
+        is_mandatory = bool(getattr(rule, "mandatory", False)) or sev == "critical"
         highest_rank = max(highest_rank, _SEVERITY_RANK.get(sev, 2))
-        if sev in ("high", "critical"):
+        if sev in ("high", "critical") or is_mandatory:
             should_block = True
+        if is_mandatory:
+            mandatory_triggered = True
         warnings.append(
             {
                 "kind": "policy_rule",
                 "rule_id": rule.id,
                 "severity": sev,
+                "mandatory": is_mandatory,
                 "files": matched[:10],
                 "message": rule.message or f"Matched policy rule '{rule.id}' ({rule.pattern}).",
             }
         )
 
     # 2. Staged test-file deletions always raise a high-severity warning.
-    deletion_check_completed = False
-    if _remaining_timeout(deadline) > 0.0:
-        deleted_out = _run_git(
-            repo_root,
-            ["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z", "--diff-filter=D", "--"],
-            timeout_s=_remaining_timeout(deadline),
-        )
-        if deleted_out is not None:
-            deletion_check_completed = True
-            deleted_tests = [
-                norm
-                for chunk in deleted_out.split("\x00")
-                if chunk and (norm := _sanitize_repo_file(chunk, repo_root)) and _is_test_path(norm)
-            ]
-            if deleted_tests:
-                highest_rank = max(highest_rank, _SEVERITY_RANK["high"])
-                should_block = True
-                warnings.append(
-                    {
-                        "kind": "deleted_tests",
-                        "rule_id": "staged-test-deletion",
-                        "severity": "high",
-                        "files": deleted_tests[:10],
-                        "message": f"Staged deletion removes {len(deleted_tests)} test file(s).",
-                    }
-                )
-
-    if blocking and not deletion_check_completed:
-        result_status = "incomplete"
+    if deleted_tests:
         highest_rank = max(highest_rank, _SEVERITY_RANK["high"])
         should_block = True
         warnings.append(
             {
+                "kind": "deleted_tests",
+                "rule_id": "staged-test-deletion",
+                "severity": "high",
+                "files": deleted_tests[:10],
+                "message": f"Staged deletion removes {len(deleted_tests)} test file(s).",
+            }
+        )
+
+    incomplete = False
+    if not deletion_check_completed:
+        incomplete = True
+        result_status = "incomplete"
+        if blocking:
+            highest_rank = max(highest_rank, _SEVERITY_RANK["high"])
+            should_block = True
+            msg = "Staged test-deletion check did not complete within the budget; failing closed in blocking mode."
+            sev = "high"
+        else:
+            msg = "Staged test-deletion check did not complete within the budget (advisory)."
+            sev = "medium"
+        warnings.append(
+            {
                 "kind": "incomplete_check",
                 "rule_id": "staged-test-deletion-unavailable",
-                "severity": "high",
+                "severity": sev,
                 "files": [],
-                "message": "Staged test-deletion check did not complete within the budget; failing closed in blocking mode.",
+                "message": msg,
             }
         )
 
@@ -616,6 +655,14 @@ def run_hook_check(
 
     rank_to_level = {0: "low", 1: "low", 2: "medium", 3: "high", 4: "critical"}
     risk_level = rank_to_level.get(highest_rank, "low")
+    skip_denied = False
+    if clean_skip_reason:
+        if mandatory_triggered or (blocking and result_status == "incomplete"):
+            skip_denied = True
+        else:
+            should_block = False
+            result_status = "skipped_with_reason"
+
     summary = (
         f"Flagged {len(warnings)} warning(s) across {len(checked_files)} file(s) (risk={risk_level})."
         if warnings
@@ -628,6 +675,8 @@ def run_hook_check(
         warnings=warnings,
         should_block=should_block,
         summary=summary,
+        skip_denied=skip_denied,
+        incomplete=incomplete,
     )
 
 

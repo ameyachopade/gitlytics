@@ -226,7 +226,12 @@ def test_lib2_23_serve_dashboard_env_token_leakage():
     orig_token = os.environ.get("GITLYTICS_TOKEN")
     try:
         with patch.object(uvicorn, "run"):
-            serve_dashboard(host="0.0.0.0", port=8000, token="secret_token_123")
+            serve_dashboard(
+                host="0.0.0.0",
+                port=8000,
+                token="secret_token_123",
+                public_bind=True,
+            )
             assert "GITLYTICS_TOKEN" not in os.environ
     finally:
         if orig_token:

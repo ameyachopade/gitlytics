@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .classifier import (
@@ -410,4 +410,121 @@ def compute_ownership_metrics(
     }
 
 
-__all__ = ["compute_ownership_metrics"]
+def _format_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def build_ownership_history(
+    commits: Sequence[NormalizedCommit | Mapping[str, Any]],
+    *,
+    bucket_days: int = 30,
+) -> dict[str, Any]:
+    """Build chronological ownership windows from observed Git history only.
+
+    Excludes bot accounts and tracks active owners, bus factor, onboarding
+    contributors (first window observed), and returning contributors (active
+    again after being absent in the immediately preceding window) without
+    emitting individual productivity scores or rankings.
+    """
+    safe_bucket_days = max(1, min(int(bucket_days), 365))
+    bots_excluded = 0
+    human_events: list[tuple[datetime, str, str]] = []
+
+    for commit in commits:
+        author = _author_from_commit(commit)
+        if author.is_bot:
+            bots_excluded += 1
+            continue
+        key = _canonical_human_key(author)
+        if key == "unknown":
+            continue
+        raw_date = (
+            commit.committed_at
+            if isinstance(commit, NormalizedCommit)
+            else (commit.get("committed_at") or commit.get("date"))
+        )
+        committed_dt = _parse_utc(raw_date)
+        if committed_dt is None:
+            continue
+        display = (author.login or author.name or key).strip() or key
+        human_events.append((committed_dt, key, display))
+
+    if not human_events:
+        return {
+            "bucket_days": safe_bucket_days,
+            "total_commits_analyzed": 0,
+            "bots_excluded": bots_excluded,
+            "windows": [],
+        }
+
+    human_events.sort(key=lambda item: item[0])
+    origin_dt = human_events[0][0]
+    bucket_seconds = float(safe_bucket_days) * 86400.0
+
+    buckets: dict[int, list[tuple[str, str]]] = {}
+    max_idx = 0
+    for dt, key, display in human_events:
+        idx = int((dt - origin_dt).total_seconds() // bucket_seconds)
+        if idx > max_idx:
+            max_idx = idx
+        buckets.setdefault(idx, []).append((key, display))
+
+    seen_ever: set[str] = set()
+    prev_window_keys: set[str] = set()
+    windows: list[dict[str, Any]] = []
+
+    for idx in sorted(buckets.keys()):
+        win_start = origin_dt + timedelta(days=idx * safe_bucket_days)
+        win_end = win_start + timedelta(days=safe_bucket_days)
+        entries = buckets[idx]
+
+        counts: Counter[str] = Counter()
+        display_by_key: dict[str, str] = {}
+        for key, display in entries:
+            counts[key] += 1
+            display_by_key.setdefault(key, display)
+
+        current_keys = set(counts.keys())
+        onboarding_keys = current_keys - seen_ever
+        returning_keys = (current_keys & seen_ever) - prev_window_keys
+
+        active_owners = sorted(
+            (display_by_key[k] for k in current_keys),
+            key=lambda name: (name.casefold(), name),
+        )
+        onboarding = sorted(
+            (display_by_key[k] for k in onboarding_keys),
+            key=lambda name: (name.casefold(), name),
+        )
+        returning = sorted(
+            (display_by_key[k] for k in returning_keys),
+            key=lambda name: (name.casefold(), name),
+        )
+
+        windows.append(
+            {
+                "start": _format_utc(win_start),
+                "end": _format_utc(win_end),
+                "commit_count": len(entries),
+                "active_owners": active_owners,
+                "active_owner_count": len(active_owners),
+                "bus_factor": _compute_bus_factor(counts),
+                "onboarding_contributors": onboarding,
+                "onboarding_count": len(onboarding),
+                "returning_contributors": returning,
+                "returning_count": len(returning),
+            }
+        )
+
+        seen_ever.update(current_keys)
+        prev_window_keys = current_keys
+
+    return {
+        "bucket_days": safe_bucket_days,
+        "total_commits_analyzed": len(human_events),
+        "bots_excluded": bots_excluded,
+        "windows": windows,
+    }
+
+
+__all__ = ["build_ownership_history", "compute_ownership_metrics"]

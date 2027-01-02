@@ -584,3 +584,15 @@ def test_unknown_tool_does_not_suggest_disabled_tools_when_enabled_tools_empty()
     assert rpc_res["error"]["code"] == -32602
     assert "did you mean" not in rpc_res["error"]["message"].lower()
     assert "data" not in rpc_res["error"]
+
+
+def test_local_tools_count_stays_11_and_all_aliases_resolve_silently():
+    from gitlytics.mcp.schemas import LOCAL_LEGACY_TOOL_ALIASES, resolve_local_tool_name
+
+    server = LocalMcpServer()
+    listed = _listed_tool_names(server)
+    assert len(listed) == 11
+    for alias, target in LOCAL_LEGACY_TOOL_ALIASES.items():
+        assert alias not in listed
+        assert resolve_local_tool_name(alias) == target
+        assert target in listed

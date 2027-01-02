@@ -16,7 +16,7 @@ STATIC_HEADERS = STATIC_DIR / "_headers"
 STATIC_ASSETS = STATIC_DIR / "assets"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
-EXPECTED_STATIC_VERSION = "0.15.0"
+EXPECTED_STATIC_VERSION = "0.16.0"
 
 FORBIDDEN_CLOUD_CHUNK_PREFIXES = (
     "McpWorkspaceView",
@@ -163,6 +163,43 @@ def test_public_source_respects_open_core_boundary() -> None:
     assert not unauthorized_domains, (
         f"unauthorized domains found in public source: {unauthorized_domains}"
     )
+
+
+PRIVATE_REPO_NAMES = (
+    "gitlytics-backend",
+    "gitlytics-frontend",
+    "gitlytics-portfolio",
+    "gitlytics-metadata-pages",
+    "gitlytics-widgets",
+    "gitlytics-docs",
+    "gitlytics-test-sandbox",
+)
+
+
+def test_public_source_and_integrations_contain_no_private_repo_names() -> None:
+    candidate_files = sorted(
+        list(SRC_ROOT.rglob("*.py")) + list(SRC_ROOT.rglob("*.ts"))
+    )
+    assert candidate_files
+    leaked: list[str] = []
+    for path in candidate_files:
+        text = path.read_text(encoding="utf-8", errors="replace").lower()
+        rel = path.relative_to(ROOT).as_posix()
+        for priv in PRIVATE_REPO_NAMES:
+            if priv in text:
+                leaked.append(f"{rel}: {priv}")
+    assert leaked == [], f"Private repository name leaked into public package: {leaked}"
+
+
+def test_forbidden_chunks_empty_in_static_assets() -> None:
+    assert STATIC_ASSETS.is_dir()
+    asset_names = sorted(p.name for p in STATIC_ASSETS.iterdir() if p.is_file())
+    forbidden_chunks = [
+        name
+        for name in asset_names
+        if any(name.lower().startswith(p.lower()) for p in FORBIDDEN_CLOUD_CHUNK_PREFIXES)
+    ]
+    assert forbidden_chunks == []
 
 
 def test_cross_os_ci_workflow_is_hardened_and_complete() -> None:

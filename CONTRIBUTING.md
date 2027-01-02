@@ -1,6 +1,6 @@
 # Contributing to Gitlytics (Core Library & CLI)
 
-Thank you for contributing to the **Gitlytics Ecosystem**. This repository contains the `gitlytics` Python package, CLI (`fetch`, `sync`, `stars`, `dashboard`, `mcp`), Python SDK, local stdio MCP server, and self-hosted dashboard server.
+Thank you for contributing to the **Gitlytics Ecosystem**. This repository contains the `gitlytics` Python package, CLI (`gate`, `fetch`, `sync`, `dashboard`, `stars`, `doctor`, `report`, `analyze`, `audit`, `hook`, `test-impact`, `mcp`, `release-check`, `coverage`, `setup` / `install-mcp`, `init`, `context`, `explain-risk`, `changes`, `hotspots`, `ownership`, `coupling`, `compare`, `summary`, `workspace`, `vault`), Python SDK, local stdio MCP server, and self-hosted dashboard server.
 
 ## Getting Started
 
@@ -13,7 +13,7 @@ Thank you for contributing to the **Gitlytics Ecosystem**. This repository conta
    ```bash
    python -m venv .venv
    source .venv/bin/activate   # Windows: .venv\Scripts\activate
-   pip install -e ".[dev]"
+   pip install -e ".[dev,dashboard]"
    ```
 3. Create a feature branch:
    ```bash
@@ -30,7 +30,7 @@ python -m pytest -q
 
 Key suites to run when touching specific subsystems:
 - CLI & local MCP server: `python -m pytest -q tests/test_cli.py tests/test_init.py tests/test_mcp_local.py`
-- CSV archive & sync logic: `python -m pytest -q tests/test_csv.py tests/test_sync.py`
+- CSV archive & sync logic: `python -m pytest -q tests/test_cli_and_csv_regressions.py tests/test_sync_and_cli_regressions.py tests/test_vault_maintenance.py`
 
 ## Standards & Guardrails
 
@@ -51,7 +51,9 @@ Key suites to run when touching specific subsystems:
 | Project | Role | Link |
 | :--- | :--- | :--- |
 | [gitlytics](https://github.com/ameyachopade/gitlytics) *(this repo)* | Core Python library, CLI, local stdio MCP & local dashboard | [PyPI](https://pypi.org/project/gitlytics) |
-| [gitlytics-plugin](https://github.com/ameyachopade/gitlytics-plugin) | Official Antigravity plugin, MCP config & 4 `npx skills` | [skills.sh](https://skills.sh/ameyachopade/gitlytics-plugin) |
+| [gitlytics-npm](https://github.com/ameyachopade/gitlytics-npm) | Zero-dependency Node.js CLI, JS/TS SDK & dual-mode MCP | [npm (`@gitlytics/cli`)](https://www.npmjs.com/package/@gitlytics/cli) |
+| [gitlytics-plugin](https://github.com/ameyachopade/gitlytics-plugin) | Official Antigravity plugin, MCP config & 7 `npx skills` | [skills.sh](https://skills.sh/ameyachopade/gitlytics-plugin) |
 | [gitlytics-github-traffic-automation](https://github.com/ameyachopade/gitlytics-github-traffic-automation) | Composite GitHub Action for automated CSV backups | [GitHub Action](https://github.com/ameyachopade/gitlytics-github-traffic-automation) |
+| **Gitlytics Portfolio & Widgets** | Verified developer dossiers & interactive SVG/2x PNG Embed Studio | [portfolio.gitlytics.dev](https://portfolio.gitlytics.dev) / [widgets.gitlytics.dev](https://widgets.gitlytics.dev) |
 | **Gitlytics Web & Docs** | Homepage, Docs Hub & Engineering Blog | [gitlytics.dev](https://gitlytics.dev) / [docs.gitlytics.dev](https://docs.gitlytics.dev) / [blog.gitlytics.dev](https://blog.gitlytics.dev) |
 | Gitlytics Cloud Dashboard & API | Hosted Analytics Dashboard, SVG Engine & MCP Server | [dashboard.gitlytics.dev](https://dashboard.gitlytics.dev) / [api.gitlytics.dev](https://api.gitlytics.dev) |

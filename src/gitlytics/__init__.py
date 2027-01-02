@@ -4,6 +4,7 @@
 
 import importlib
 import logging
+from typing import TYPE_CHECKING
 
 from ._version import __version__
 from .exceptions import (
@@ -15,6 +16,12 @@ from .exceptions import (
     StarHistoryFetchError,
     TokenExpiredError,
 )
+
+if TYPE_CHECKING:
+    from .exceptions import GitlyticsError as GitlyticsError
+    from .intelligence.context import build_local_context as build_local_context
+    from .intelligence.local_git import analyze_local_repo as analyze_local_repo
+    from .intelligence.release_readiness import run_local_release_check as run_local_release_check
 
 # Attach a silent NullHandler so library logs never surprise caller applications.
 logging.getLogger(__name__).addHandler(logging.NullHandler())
@@ -28,6 +35,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "read_csv_df": (".io.csv", "read_csv_df"),
     "_write_csv_safely": (".io.atomic", "_write_csv_safely"),
     "_write_json_safely": (".io.atomic", "_write_json_safely"),
+    "analyze_local_repo": (".intelligence.local_git", "analyze_local_repo"),
+    "build_local_context": (".intelligence.context", "build_local_context"),
+    "run_local_release_check": (".intelligence.release_readiness", "run_local_release_check"),
 }
 
 __all__ = [
@@ -36,7 +46,11 @@ __all__ = [
     "sync",
     "serve_dashboard",
     "read_csv_df",
+    "analyze_local_repo",
+    "build_local_context",
+    "run_local_release_check",
     "__version__",
+    "GitlyticsError",
     "GitHubAPIError",
     "GitHubRateLimitError",
     "NoTrafficDataError",
@@ -47,7 +61,7 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    """Lazily resolve heavy SDK, star-history, and I/O helpers on first access."""
+    """Lazily resolve SDK, intelligence, star-history, and I/O helpers on first access."""
     target = _LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

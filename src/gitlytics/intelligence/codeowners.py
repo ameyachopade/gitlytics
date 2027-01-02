@@ -818,16 +818,29 @@ def rank_pr_triage_inbox(
             raw_score = risk_info.get("score")
         if raw_score is None:
             raw_score = pr.get("risk_score")
-        try:
-            risk_score: Optional[float] = float(raw_score) if raw_score is not None else None
-        except (TypeError, ValueError):
-            risk_score = None
+        risk_score: Optional[float] = None
+        if raw_score is not None and not isinstance(raw_score, bool):
+            try:
+                parsed_score = float(raw_score)
+                if math.isfinite(parsed_score):
+                    risk_score = parsed_score
+            except (TypeError, ValueError):
+                risk_score = None
+
+        explicit_assessed = risk_info.get("risk_assessed")
+        if explicit_assessed is None:
+            explicit_assessed = pr.get("risk_assessed")
 
         raw_level = str(
             risk_info.get("risk_level") or risk_info.get("level") or pr.get("risk_level") or ""
         ).strip().lower()
-        if raw_level in _RISK_WEIGHTS:
+        if explicit_assessed is False:
+            risk_level = "unknown"
+            risk_score = None
+            risk_assessed = False
+        elif raw_level in _RISK_WEIGHTS:
             risk_level = raw_level
+            risk_assessed = True
         elif risk_score is not None:
             if risk_score >= 70.0:
                 risk_level = "high"
@@ -835,9 +848,12 @@ def rank_pr_triage_inbox(
                 risk_level = "medium"
             else:
                 risk_level = "low"
+            risk_assessed = True
         else:
-            risk_level = "low"
-        risk_weight = _RISK_WEIGHTS[risk_level]
+            # Missing risk inputs must remain explicitly unassessed rather than becoming "low".
+            risk_level = "unknown"
+            risk_assessed = False
+        risk_weight = _RISK_WEIGHTS.get(risk_level, 1.0)
 
         explicit_wait = pr.get("wait_hours")
         if explicit_wait is not None:
@@ -927,6 +943,7 @@ def rank_pr_triage_inbox(
                 "url": str(pr.get("html_url") or pr.get("url") or ""),
                 "risk_level": risk_level,
                 "risk_score": risk_score,
+                "risk_assessed": risk_assessed,
                 "risk_weight": risk_weight,
                 "wait_hours": round(wait_hours, 2),
                 "size_lines": size_lines,

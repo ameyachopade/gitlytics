@@ -15,3 +15,10 @@
   entry: gitlytics hook check
   language: python
   pass_filenames: false
+
+- id: gitlytics-pre-push-advisory
+  name: Gitlytics pre-push advisory risk gate
+  entry: gitlytics gate --mode advisory
+  language: python
+  stages: [pre-push]
+  pass_filenames: false

@@ -93,6 +93,413 @@ _TRAILER_LINE_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
+_EXPLICIT_AI_LABELS = frozenset(
+    {
+        "ai",
+        "ai-assisted",
+        "ai_assisted",
+        "ai-generated",
+        "ai_generated",
+        "agentic",
+        "copilot",
+        "claude",
+        "claude-code",
+        "cursor",
+        "codex",
+        "devin",
+        "aider",
+        "sweep",
+    }
+)
+_EXPLICIT_UNASSISTED_LABELS = frozenset(
+    {
+        "unassisted",
+        "human-authored",
+        "human_authored",
+        "human-only",
+        "human_only",
+    }
+)
+_HEURISTIC_BRANCH_PREFIXES = (
+    "ai/",
+    "agent/",
+    "copilot/",
+    "claude/",
+    "codex/",
+    "cursor/",
+    "devin/",
+    "sweep/",
+    "aider/",
+)
+
+
+def _extract_label_names(change: Mapping[str, Any]) -> list[str]:
+    raw_labels = change.get("labels") or ()
+    if not isinstance(raw_labels, Sequence) or isinstance(raw_labels, (str, bytes)):
+        return []
+    names: list[str] = []
+    for item in raw_labels:
+        if isinstance(item, str) and item.strip():
+            names.append(item.strip().lower())
+        elif isinstance(item, Mapping):
+            name = str(item.get("name") or "").strip().lower()
+            if name:
+                names.append(name)
+    return names
+
+
+def classify_attribution(change: Mapping[str, Any]) -> dict[str, Any]:
+    """Classify AI attribution using explicit metadata first, then labeled heuristics.
+
+    Keeps explicit unassisted declarations strictly separate from unknown changes
+    and returns evidence strings explaining how the classification was reached.
+    """
+    if not isinstance(change, Mapping) or not change:
+        return {"kind": "unknown", "confidence": "unknown", "evidence": []}
+
+    explicit_ai_evidence: list[str] = []
+
+    if change.get("ai_assisted") is True:
+        explicit_ai_evidence.append("explicit:ai_assisted")
+
+    raw_tools = change.get("ai_tools")
+    if isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes)):
+        for tool in raw_tools:
+            clean = str(tool or "").strip().lower()
+            if clean:
+                explicit_ai_evidence.append(f"explicit:ai_tools:{clean}")
+
+    # Check explicit co-author fields (string or list of strings).
+    coauthor_entries: list[str] = []
+    for key in ("co_authored_by", "coauthors"):
+        raw = change.get(key)
+        if isinstance(raw, str) and raw.strip():
+            coauthor_entries.append(raw.strip())
+        elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            for entry in raw:
+                if isinstance(entry, str) and entry.strip():
+                    coauthor_entries.append(entry.strip())
+
+    for entry in coauthor_entries:
+        detected = _detect_ai_tools(entry)
+        if detected:
+            for tool in detected:
+                explicit_ai_evidence.append(f"trailer:co-authored-by:{tool}")
+        elif _AGENTIC_TOKEN_RE.search(entry):
+            explicit_ai_evidence.append("trailer:co-authored-by:agent")
+
+    # Check explicit commit/PR trailers in messages.
+    messages = _extract_pr_messages(change, {})
+    for msg in messages:
+        for match in _TRAILER_LINE_RE.finditer(msg):
+            line = match.group(0)
+            detected = _detect_ai_tools(line)
+            if detected:
+                for tool in detected:
+                    explicit_ai_evidence.append(f"trailer:{tool}")
+            elif _AGENTIC_TOKEN_RE.search(line):
+                explicit_ai_evidence.append("trailer:agent")
+
+    # Check explicit AI labels.
+    labels = _extract_label_names(change)
+    for lbl in labels:
+        if lbl in _EXPLICIT_AI_LABELS:
+            explicit_ai_evidence.append(f"label:{lbl}")
+
+    if explicit_ai_evidence:
+        return {
+            "kind": "ai_assisted",
+            "confidence": "confirmed",
+            "evidence": list(dict.fromkeys(explicit_ai_evidence)),
+        }
+
+    # Explicit unassisted declarations are kept distinct from unknown.
+    explicit_unassisted: list[str] = []
+    if change.get("ai_assisted") is False:
+        explicit_unassisted.append("explicit:ai_assisted_false")
+    if change.get("human_authored") is True:
+        explicit_unassisted.append("explicit:human_authored")
+    if change.get("unassisted") is True:
+        explicit_unassisted.append("explicit:unassisted")
+    for lbl in labels:
+        if lbl in _EXPLICIT_UNASSISTED_LABELS:
+            explicit_unassisted.append(f"label:{lbl}")
+
+    if explicit_unassisted:
+        return {
+            "kind": "unassisted",
+            "confidence": "confirmed",
+            "evidence": list(dict.fromkeys(explicit_unassisted)),
+        }
+
+    # Labeled heuristics second: branch naming or coding-agent bot identity.
+    heuristic_evidence: list[str] = []
+    branch = _extract_pr_branch(change)[:256]
+    if branch:
+        low_branch = branch.lower()
+        if any(low_branch.startswith(prefix) for prefix in _HEURISTIC_BRANCH_PREFIXES) or _AGENTIC_TOKEN_RE.search(branch):
+            heuristic_evidence.append(f"heuristic:branch:{branch}")
+
+    login, email = _extract_pr_author(change)
+    if (login or email) and not _is_dependency_bot(login, email):
+        ident = f"{login} {email}"[:512]
+        if _AGENTIC_TOKEN_RE.search(ident) or _is_coding_agent_bot_login(login) or _detect_ai_tools(ident):
+            heuristic_evidence.append(f"heuristic:author:{login or email}")
+
+    if heuristic_evidence:
+        return {
+            "kind": "ai_assisted",
+            "confidence": "inferred",
+            "evidence": list(dict.fromkeys(heuristic_evidence)),
+        }
+
+    return {"kind": "unknown", "confidence": "unknown", "evidence": []}
+
+
+def evaluate_review_concentration(
+    reviews: Sequence[Mapping[str, Any]],
+    *,
+    min_reviews: int = 10,
+    concentration_threshold_pct: float = 50.0,
+) -> dict[str, Any]:
+    """Check aggregate review concentration without emitting individual ratings.
+
+    Enforces a minimum floor of 10 observed reviews before surfacing an overload
+    warning so tiny review samples never trigger false concentration alerts.
+    """
+    safe_min = max(10, int(min_reviews))
+    counts_by_reviewer: dict[str, int] = {}
+    observed = 0
+
+    for item in reviews:
+        if not isinstance(item, Mapping):
+            continue
+        raw_reviewer = item.get("reviewer") or item.get("author") or item.get("user")
+        if isinstance(raw_reviewer, Mapping):
+            login = str(raw_reviewer.get("login") or raw_reviewer.get("name") or "").strip().lower()
+            email = str(raw_reviewer.get("email") or "").strip().lower()
+        else:
+            login = str(raw_reviewer or "").strip().lower()
+            email = str(item.get("reviewer_email") or "").strip().lower()
+        if not login and not email:
+            continue
+        if _is_dependency_bot(login, email) or _is_bot_identity(login, email):
+            continue
+        key = login or email
+        counts_by_reviewer[key] = counts_by_reviewer.get(key, 0) + 1
+        observed += 1
+
+    unique_reviewers = len(counts_by_reviewer)
+    if observed < safe_min or unique_reviewers == 0:
+        return {
+            "observed_reviews": observed,
+            "min_reviews": safe_min,
+            "unique_reviewers": unique_reviewers,
+            "top_reviewer_share_pct": None,
+            "overload_warning": False,
+            "sufficient_sample": False,
+        }
+
+    top_count = max(counts_by_reviewer.values())
+    top_share = round((top_count / float(observed)) * 100.0, 1)
+    return {
+        "observed_reviews": observed,
+        "min_reviews": safe_min,
+        "unique_reviewers": unique_reviewers,
+        "top_reviewer_share_pct": top_share,
+        "overload_warning": top_share >= float(concentration_threshold_pct),
+        "sufficient_sample": True,
+    }
+
+
+def compute_cohort_survival(
+    prs: Sequence[Mapping[str, Any]],
+    commits: Sequence[Mapping[str, Any]],
+    *,
+    now_utc: Optional[datetime] = None,
+    min_cohort_size: int = 3,
+    horizons: Sequence[int] = (7, 30, 90),
+) -> dict[str, Any]:
+    """Compute mature 7/30/90-day cohort survival with complementary suppression.
+
+    Changes younger than a horizon are excluded from that horizon's eligibility
+    denominator. When any non-empty cohort falls below the minimum PR floor,
+    related totals, shares, and cross-cohort deltas are withheld so the suppressed
+    cohort cannot be reconstructed by subtraction.
+    """
+    safe_min = max(3, int(min_cohort_size))
+    safe_horizons = tuple(sorted({max(1, int(h)) for h in horizons}))
+    ref_now_ts = (
+        _parse_iso_timestamp(now_utc)
+        if now_utc is not None
+        else datetime.now(timezone.utc).timestamp()
+    )
+    if ref_now_ts is None:
+        ref_now_ts = datetime.now(timezone.utc).timestamp()
+
+    commit_events_by_file: dict[str, list[tuple[float, str]]] = {}
+    commit_files_by_sha: dict[str, list[str]] = {}
+    for commit in commits:
+        sha, _, date, _, files = _extract_commit_fields(commit)
+        ts = _commit_timestamp(date)
+        norm_paths: list[str] = []
+        for raw_path, _, _ in files:
+            norm = _normalize_path(raw_path)
+            if not norm:
+                continue
+            norm_paths.append(norm)
+            if ts != float("-inf"):
+                commit_events_by_file.setdefault(norm, []).append((ts, sha))
+        if sha:
+            commit_files_by_sha[sha] = norm_paths
+    for events in commit_events_by_file.values():
+        events.sort(key=lambda item: item[0])
+
+    cohort_keys = ("ai_assisted", "unassisted", "unknown")
+    raw_buckets: dict[str, dict[str, Any]] = {
+        key: {
+            "pr_count": 0,
+            "eligible": {h: 0 for h in safe_horizons},
+            "survived": {h: 0 for h in safe_horizons},
+        }
+        for key in cohort_keys
+    }
+
+    for pr in prs:
+        if not isinstance(pr, Mapping) or not _is_merged_pr(pr):
+            continue
+        login, email = _extract_pr_author(pr)
+        if _is_dependency_bot(login, email):
+            continue
+        attribution = classify_attribution(pr)
+        kind = attribution["kind"]
+        if kind not in raw_buckets:
+            kind = "unknown"
+        bucket = raw_buckets[kind]
+        bucket["pr_count"] += 1
+
+        merged_ts = _parse_iso_timestamp(pr.get("merged_at"))
+        if merged_ts is None:
+            continue
+        age_seconds = ref_now_ts - merged_ts
+        if age_seconds < 0.0:
+            continue
+
+        pr_files = _extract_pr_files(pr, commit_files_by_sha)
+        pr_shas = _extract_pr_shas(pr)
+
+        for h in safe_horizons:
+            h_seconds = float(h) * 86400.0
+            if age_seconds < h_seconds:
+                continue
+            bucket["eligible"][h] += 1
+
+            explicit_survived = pr.get(f"survived_{h}d")
+            if isinstance(explicit_survived, bool):
+                if explicit_survived:
+                    bucket["survived"][h] += 1
+                continue
+
+            reworked = False
+            for path in pr_files:
+                for ev_ts, ev_sha in commit_events_by_file.get(path, ()):
+                    if ev_sha and ev_sha in pr_shas:
+                        continue
+                    delta_s = ev_ts - merged_ts
+                    if delta_s <= 0.0:
+                        continue
+                    if delta_s <= h_seconds:
+                        reworked = True
+                        break
+                if reworked:
+                    break
+            if not reworked:
+                bucket["survived"][h] += 1
+
+    suppressed_cohorts = [
+        key for key in cohort_keys if 0 < raw_buckets[key]["pr_count"] < safe_min
+    ]
+    cohort_level_suppression = len(suppressed_cohorts) > 0
+    # Track horizons where any cohort has a non-zero eligible count below the floor
+    # so totals and deltas cannot be used to reconstruct the suppressed horizon cell.
+    suppressed_horizons = [
+        h
+        for h in safe_horizons
+        if any(0 < raw_buckets[k]["eligible"][h] < safe_min for k in cohort_keys)
+    ]
+    suppressed_horizons_set = set(suppressed_horizons)
+    complementary_suppression = cohort_level_suppression or len(suppressed_horizons) > 0
+    total_prs = sum(raw_buckets[key]["pr_count"] for key in cohort_keys)
+
+    cohorts_out: dict[str, dict[str, Any]] = {}
+    for key in cohort_keys:
+        bucket = raw_buckets[key]
+        count = bucket["pr_count"]
+        is_suppressed = key in suppressed_cohorts
+        entry: dict[str, Any] = {
+            "pr_count": None if is_suppressed else count,
+            "share_pct": (
+                None
+                if (is_suppressed or cohort_level_suppression or total_prs <= 0)
+                else round((count / float(total_prs)) * 100.0, 1)
+            ),
+            "suppressed": is_suppressed,
+        }
+        for h in safe_horizons:
+            elig = bucket["eligible"][h]
+            surv = bucket["survived"][h]
+            horizon_cell_suppressed = 0 < elig < safe_min
+            if is_suppressed or horizon_cell_suppressed:
+                entry[f"eligible_{h}d"] = None
+                entry[f"survival_{h}d"] = None
+            elif elig < safe_min:
+                entry[f"eligible_{h}d"] = elig
+                entry[f"survival_{h}d"] = None
+            else:
+                entry[f"eligible_{h}d"] = elig
+                entry[f"survival_{h}d"] = round((surv / float(elig)) * 100.0, 1)
+        cohorts_out[key] = entry
+
+    if cohort_level_suppression:
+        totals_out: Optional[dict[str, Any]] = None
+        deltas_out: Optional[dict[str, Optional[float]]] = None
+    else:
+        totals_out = {"total_prs": total_prs}
+        deltas_out = {}
+        for h in safe_horizons:
+            if h in suppressed_horizons_set:
+                totals_out[f"eligible_{h}d"] = None
+                totals_out[f"survival_{h}d"] = None
+                deltas_out[f"survival_{h}d_pp"] = None
+                continue
+            tot_elig = sum(raw_buckets[k]["eligible"][h] for k in cohort_keys)
+            tot_surv = sum(raw_buckets[k]["survived"][h] for k in cohort_keys)
+            totals_out[f"eligible_{h}d"] = tot_elig
+            totals_out[f"survival_{h}d"] = (
+                round((tot_surv / float(tot_elig)) * 100.0, 1)
+                if tot_elig >= safe_min
+                else None
+            )
+            ai_val = cohorts_out["ai_assisted"].get(f"survival_{h}d")
+            un_val = cohorts_out["unassisted"].get(f"survival_{h}d")
+            deltas_out[f"survival_{h}d_pp"] = (
+                round(float(ai_val) - float(un_val), 1)
+                if (ai_val is not None and un_val is not None)
+                else None
+            )
+
+    return {
+        "min_cohort_size": safe_min,
+        "horizons_days": list(safe_horizons),
+        "complementary_suppression_applied": complementary_suppression,
+        "suppressed_cohorts": suppressed_cohorts,
+        "suppressed_horizons": suppressed_horizons,
+        "complementary_suppression_horizons": list(suppressed_horizons),
+        "cohorts": cohorts_out,
+        "totals": totals_out,
+        "deltas": deltas_out,
+    }
+
 
 def _extract_pr_branch(pr: Mapping[str, Any]) -> str:
     for key in ("head_ref", "head_branch", "branch", "source_branch"):
@@ -435,6 +842,8 @@ def compute_ai_durability_scorecard(
     *,
     ast_by_file: Optional[Mapping[str, Any]] = None,
     min_cohort_size: int = 3,
+    now_utc: Optional[datetime] = None,
+    reviews: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Compare durability metrics for AI-assisted vs. human-only merged PRs.
 
@@ -804,6 +1213,24 @@ def compute_ai_durability_scorecard(
         rework_hotspots = rework_hotspots[:10]
 
     overall_rework = compute_14d_rework_rate(commits) if commits else None
+    cohort_survival = compute_cohort_survival(
+        prs,
+        commits,
+        now_utc=now_utc,
+        min_cohort_size=max(3, safe_min),
+    )
+
+    observed_reviews: list[Mapping[str, Any]] = []
+    if reviews is not None:
+        observed_reviews.extend(r for r in reviews if isinstance(r, Mapping))
+    else:
+        for pr in prs:
+            if not isinstance(pr, Mapping):
+                continue
+            pr_reviews = pr.get("reviews")
+            if isinstance(pr_reviews, Sequence) and not isinstance(pr_reviews, (str, bytes)):
+                observed_reviews.extend(r for r in pr_reviews if isinstance(r, Mapping))
+    review_concentration = evaluate_review_concentration(observed_reviews)
 
     return {
         "status": status,
@@ -820,9 +1247,14 @@ def compute_ai_durability_scorecard(
         ),
         "rework_hotspots": rework_hotspots,
         "repo_rework_14d_pct": overall_rework["rework_14d_pct"] if overall_rework else None,
+        "cohort_survival": cohort_survival,
+        "review_concentration": review_concentration,
     }
 
 
 __all__ = [
+    "classify_attribution",
     "compute_ai_durability_scorecard",
+    "compute_cohort_survival",
+    "evaluate_review_concentration",
 ]

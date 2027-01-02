@@ -227,6 +227,18 @@ def test_cli_dashboard_gates_all_non_loopback_hosts_and_preserves_explicit_ip():
     ):
         cli_main(["dashboard", "--host", "192.168.1.50", "--public-bind"])
     assert captured["host"] == "192.168.1.50"
+    assert captured["public_bind"] is True
+
+
+def test_sdk_serve_dashboard_requires_public_bind_for_non_loopback():
+    """serve_dashboard must fail closed on non-loopback hosts unless public_bind=True."""
+    from gitlytics import serve_dashboard
+
+    with pytest.raises(ValueError, match="public_bind=True"):
+        serve_dashboard(host="0.0.0.0", port=8000)
+
+    with pytest.raises(ValueError, match="public_bind=True"):
+        serve_dashboard(host="192.168.1.50", port=8000)
 
 
 def test_publish_workflow_isolates_oidc_publish_from_build_and_test():

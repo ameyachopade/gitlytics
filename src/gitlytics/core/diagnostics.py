@@ -235,21 +235,41 @@ def run_doctor(
     token: Optional[str] = None,
     data_dir: str | Path = "./data",
     cwd: str | Path | None = None,
+    *,
+    agents: bool = False,
+    mcp: bool = False,
+    hooks: bool = False,
+    offline: bool = False,
+    home: str | Path | None = None,
+    which: Any = None,
 ) -> dict[str, Any]:
-    """Run full environment, token, rate-limit, and CSV vault diagnostics."""
+    """Run environment, token, rate-limit, CSV vault, and optional agent/MCP/hook diagnostics."""
     detected_repo = detect_repo_from_git_config(cwd)
-    token_check = check_github_token(token)
+    if offline:
+        token_check: dict[str, Any] = {
+            "configured": bool(token),
+            "valid": False,
+            "status": "skipped_offline",
+            "scopes": [],
+            "has_traffic_scope": False,
+            "rest": None,
+            "graphql": None,
+            "message": "Offline mode enabled; skipped remote GitHub API check.",
+        }
+    else:
+        token_check = check_github_token(token)
     vault = _scan_csv_vault(data_dir)
 
     warnings: list[str] = []
     errors: list[str] = []
 
-    if token_check["configured"] and not token_check["valid"]:
-        errors.append(token_check["message"])
-    elif not token_check["configured"]:
-        warnings.append(token_check["message"])
-    elif token_check["scopes"] and not token_check["has_traffic_scope"]:
-        warnings.append(token_check["message"])
+    if not offline:
+        if token_check["configured"] and not token_check["valid"]:
+            errors.append(token_check["message"])
+        elif not token_check["configured"]:
+            warnings.append(token_check["message"])
+        elif token_check["scopes"] and not token_check["has_traffic_scope"]:
+            warnings.append(token_check["message"])
 
     if not vault["exists"]:
         warnings.append(
@@ -270,11 +290,54 @@ def run_doctor(
             f"{gap['repository']} has a {gap['max_gap_days']}-day gap in archived history."
         )
 
+    extra_sections: dict[str, Any] = {}
+    if agents or mcp or hooks:
+        import shutil as _shutil
+
+        from gitlytics.cli.agent_checks import diagnose_agents
+
+        root_path = Path(cwd) if cwd is not None else Path.cwd()
+        home_path = Path(home) if home is not None else None
+        which_fn = which if which is not None else _shutil.which
+        agent_rows = diagnose_agents(
+            root=root_path,
+            offline=offline,
+            home=home_path,
+            which=which_fn,
+            include_mcp=mcp or agents,
+            include_hooks=hooks or agents,
+        )
+        if agents:
+            extra_sections["agents"] = agent_rows
+        if mcp:
+            first_hs = next(
+                (row["local_mcp_handshake"] for row in agent_rows if row.get("local_mcp_handshake")),
+                {"ok": False, "tool_count": 0, "error": "Handshake not executed"},
+            )
+            extra_sections["mcp"] = {
+                "handshake_ok": bool(first_hs.get("ok")),
+                "tool_count": int(first_hs.get("tool_count") or 0),
+                "error": first_hs.get("error"),
+                "offline": bool(offline),
+            }
+            if not first_hs.get("ok"):
+                errors.append(f"Local MCP handshake failed: {first_hs.get('error')}")
+        if hooks:
+            extra_sections["hooks"] = [
+                {
+                    "agent": row["agent"],
+                    "hook_status": row["hook_status"],
+                    "hook_capabilities": row["hook_capabilities"],
+                }
+                for row in agent_rows
+            ]
+
     overall = "error" if errors else ("warn" if warnings else "ok")
 
-    return {
+    result: dict[str, Any] = {
         "version": __version__,
         "status": overall,
+        "offline": bool(offline),
         "detected_repo": detected_repo,
         "token": token_check,
         "vault": {
@@ -291,6 +354,8 @@ def run_doctor(
         "warnings": warnings,
         "errors": errors,
     }
+    result.update(extra_sections)
+    return result
 
 
 def build_maintainer_report(

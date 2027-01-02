@@ -446,7 +446,7 @@ def test_hooks_remediation_guards_and_edge_cases(tmp_path: Path, monkeypatch, ca
     real_run_git = hooks._run_git
 
     def _timeout_on_diff(cwd, args, *, timeout_s):
-        if "diff" in args and "--diff-filter=D" in args:
+        if "diff" in args and "--cached" in args:
             return None
         return real_run_git(cwd, args, timeout_s=timeout_s)
 
@@ -478,3 +478,96 @@ def test_hooks_remediation_guards_and_edge_cases(tmp_path: Path, monkeypatch, ca
     assert "deleted: tests/test_a.py" in out_txt
     assert "shrunk: tests/test_b.py" in out_txt
     assert "{'warning'" not in out_txt
+
+
+def test_hook_check_reasoned_skip_respects_mandatory_policies_and_preserves_manual_chains(tmp_path: Path):
+    from gitlytics.cli.hooks import install_hooks, run_hook_check
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / ".gitlytics.yml").write_text(
+        "rules:\n"
+        "  - id: advisory-docs\n"
+        "    pattern: 'docs/**'\n"
+        "    severity: high\n"
+        "    message: 'Docs change flagged.'\n"
+        "  - id: mandatory-secrets\n"
+        "    pattern: 'secrets/**'\n"
+        "    severity: critical\n"
+        "    message: 'Critical secrets policy cannot be skipped.'\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", ".gitlytics.yml"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add policy"], check=True)
+    _commit_file(repo, "docs/guide.md", "# guide\n", "add docs")
+    _commit_file(repo, "secrets/key.txt", "dummy\n", "add secret file")
+
+    # Non-mandatory high rule honors reasoned skip even in blocking mode.
+    code_skip, payload_skip = run_hook_check(
+        path=str(repo),
+        files=["docs/guide.md"],
+        blocking=True,
+        skip_reason="emergency docs hotfix approved",
+    )
+    assert code_skip == 0
+    assert payload_skip["status"] == "skipped_with_reason"
+    assert payload_skip["skip_reason"] == "emergency docs hotfix approved"
+    assert payload_skip["skip_denied"] is False
+
+    # Mandatory (critical) policy CANNOT be bypassed by skip_reason.
+    code_mand, payload_mand = run_hook_check(
+        path=str(repo),
+        files=["secrets/key.txt"],
+        blocking=True,
+        skip_reason="trying to bypass critical policy",
+    )
+    assert code_mand == 2
+    assert payload_mand["skip_denied"] is True
+
+    # JSONC comments in hook config are never overwritten.
+    claude_cfg = repo / ".claude" / "settings.json"
+    claude_cfg.parent.mkdir(parents=True)
+    raw_jsonc = '{\n  // user comment\n  "hooks": {}\n}\n'
+    claude_cfg.write_text(raw_jsonc, encoding="utf-8")
+    res = install_hooks("claude", scope="project", cwd=repo, home=tmp_path / "home")
+    assert res[0]["status"] == "manual"
+    assert claude_cfg.read_text(encoding="utf-8") == raw_jsonc
+
+
+def test_hook_check_incomplete_denies_skip_in_blocking_and_marks_advisory_incomplete(tmp_path: Path, monkeypatch):
+    from gitlytics.cli import hooks
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _commit_file(repo, "src/app.py", "X = 1\n", "init")
+
+    real_run_git = hooks._run_git
+
+    def _timeout_on_diff(cwd, args, *, timeout_s):
+        if "diff" in args and "--cached" in args:
+            return None
+        return real_run_git(cwd, args, timeout_s=timeout_s)
+
+    monkeypatch.setattr(hooks, "_run_git", _timeout_on_diff)
+
+    # Blocking mode denies skip_reason when staged test-deletion check did not complete.
+    code_blk, payload_blk = hooks.run_hook_check(
+        path=str(repo),
+        files=["src/app.py"],
+        blocking=True,
+        skip_reason="trying to skip incomplete check",
+    )
+    assert code_blk == 2
+    assert payload_blk["incomplete"] is True
+    assert payload_blk["status"] == "incomplete"
+    assert payload_blk["skip_denied"] is True
+
+    # Advisory mode also marks incomplete=True and status="incomplete".
+    code_adv, payload_adv = hooks.run_hook_check(
+        path=str(repo),
+        files=["src/app.py"],
+        blocking=False,
+    )
+    assert code_adv == 0
+    assert payload_adv["incomplete"] is True
+    assert payload_adv["status"] == "incomplete"
