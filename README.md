@@ -46,11 +46,12 @@ Pure-Git architecture audits, PR risk gates, 365+ day traffic vaults, local Reac
 pip install gitlytics                # Core CLI, SDK, vault, and local stdio MCP (Python 3.11+)
 pip install "gitlytics[dataframe]"   # pandas DataFrame helpers (`fetch_traffic`, `read_csv_df`)
 pip install "gitlytics[dashboard]"   # Adds the local React + FastAPI web studio
+pip install "gitlytics[terminal]"    # Plain terminal view marker (zero extra deps; no Textual)
 pipx install gitlytics               # Isolated global CLI install (macOS / Linux / Windows)
 uvx gitlytics analyze .              # Ephemeral zero-install offline run
 ```
 
-The `[mcp]` extra is an empty compatibility marker. Local stdio MCP ships in the core package.
+The `[mcp]` extra is an empty compatibility marker (local stdio MCP ships in the core package), and `[terminal]` is a zero-extra compatibility marker for the plain terminal view (`gitlytics dashboard --terminal`, no Textual dependency).
 
 Run your first three commands in under a minute:
 
@@ -128,7 +129,7 @@ The PyPI wheel (`gitlytics` 0.16.0) is strictly focused on **local intelligence,
 
 ## 💻 CLI Reference
 
-Live command list: `gitlytics --help`. Version 0.16.0 ships these commands:
+Live command list: `gitlytics --help`. Version 0.16.0 ships **26 commands (plus `install-mcp` alias)**:
 
 | Command | Purpose | Example |
 | :--- | :--- | :--- |
@@ -144,10 +145,10 @@ Live command list: `gitlytics --help`. Version 0.16.0 ships these commands:
 | `hook` | Install, remove, or run coding-agent pre-edit risk hooks | `gitlytics hook install --agent cursor` |
 | `test-impact` | Map changed or specified source files to impacted tests | `gitlytics test-impact --staged` |
 | `mcp` | Start the local stdio MCP server or run offline diagnostics | `gitlytics mcp check --json` |
-| `release-check` | Pre-release readiness and Python plus JS/TS exported-symbol diffs | `gitlytics release-check --since-tag v1.0.0 --json` |
+| `release-check` | Pre-release readiness, `--expected-base-sha` guard, and Python plus JS/TS exported-symbol diffs | `gitlytics release-check --since-tag v1.0.0 --expected-base-sha <sha> --json` |
 | `coverage` | Parse LCOV or Cobertura and upload a compact ≤ 50 KB summary (`GITLYTICS_API_KEY`) | `gitlytics coverage upload coverage.xml --repo owner/repo` |
 | `setup` | Detect coding agents and configure Gitlytics MCP (alias `install-mcp`) | `gitlytics setup --uninstall` |
-| `init` | Preview and apply reversible, digest-verified coding-agent MCP setup | `gitlytics init --agent cursor --scope project --mode local --dry-run` |
+| `init` | Preview and apply reversible, digest-verified MCP setup (preview exits `2`, `--dry-run` exits `0`; `--apply` prints first-run summary) | `gitlytics init --agent cursor --scope project --mode local --dry-run` |
 | `context` | Build a bounded offline context packet for changed or specified files | `gitlytics context --staged --budget 4000 --json` |
 | `explain-risk` | Explain offline risk signals, blockers, and suggested tests | `gitlytics explain-risk --json` |
 | `changes` | Summarize changed files and impacted tests offline | `gitlytics changes --json` |
@@ -170,7 +171,8 @@ Every module under `gitlytics.intelligence` inspects your checked-out `.git` his
 - **DORA Delivery Metrics (`dora.py`)** - Deployment frequency, lead time, rework rate, change-failure signals, and recovery cadence derived from history and releases.
 - **Hotspot Review Signals** - Frequently changed files with contributor shares and review rationale *(signals, not defect claims)*.
 
-> **Output contract:** data tables and success summaries write to **stdout**; all errors and warnings write to **stderr**. Exit codes: `0` success, `1` runtime/upstream error, `2` invalid input - safe for piping (`gitlytics fetch ... > out.csv`).  
+> **Output contract:** data tables and success summaries write to **stdout**; all errors and warnings write to **stderr**. Exit codes: `0` success, `1` runtime/upstream error, `2` invalid input (or unapplied `gitlytics init` preview without `--dry-run`) - safe for piping (`gitlytics fetch ... > out.csv`).  
+> **Git subprocess cache:** Offline intelligence uses a bounded in-memory HEAD/index-pure read-only Git cache (`128` entries, `4 MB` max entry, `16 MB` total) to avoid duplicate subprocess calls. Set `GITLYTICS_GIT_CACHE=0` to disable caching.  
 > **Dashboard security:** binds to `127.0.0.1` by default, never auto-promotes ambient `GITHUB_TOKEN`, and requires explicit `--public-bind` for non-loopback interfaces (disabling pre-loaded tokens). See [`SECURITY.md`](SECURITY.md).
 
 ---

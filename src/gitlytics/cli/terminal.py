@@ -84,7 +84,7 @@ def run_terminal_dashboard(
             importlib.import_module("textual")
         except ImportError:
             print(
-                'Interactive terminal extra is not installed. Install with: pip install "gitlytics[terminal]"',
+                "Interactive TUI is not included in gitlytics[terminal]; rendering plain terminal view.",
                 file=sys.stderr,
             )
         else:

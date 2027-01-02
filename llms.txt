@@ -17,15 +17,16 @@ Requires Python 3.11 or newer.
 pip install gitlytics
 pip install "gitlytics[dataframe]"   # pandas DataFrame helpers
 pip install "gitlytics[dashboard]"   # local React + FastAPI studio
+pip install "gitlytics[terminal]"    # plain terminal view marker (no extra deps; no Textual)
 pipx install gitlytics
 uvx gitlytics analyze .
 ```
 
-Core runtime dependencies are `requests`, `certifi`, and `croniter`. MCP ships in the core package. The `[mcp]` extra is an empty compatibility marker. DataFrame output (`return_format="dataframe"`, `read_csv_df`) needs `gitlytics[dataframe]`. The local web dashboard needs `gitlytics[dashboard]`.
+Core runtime dependencies are `requests`, `certifi`, and `croniter`. MCP ships in the core package. The `[mcp]` extra is an empty compatibility marker, and `[terminal]` is a zero-extra compatibility marker for the plain terminal view (`gitlytics dashboard --terminal`, no Textual dependency). DataFrame output (`return_format="dataframe"`, `read_csv_df`) needs `gitlytics[dataframe]`. The local web dashboard needs `gitlytics[dashboard]`.
 
 ## CLI
 
-Run `gitlytics --help` for the live command list. Current commands:
+Run `gitlytics --help` for the live command list. Version 0.16.0 ships 26 commands (plus `install-mcp` alias):
 
 - `gate` - local change risk gate (advisory or blocking, JSON or SARIF 2.1.0)
 - `fetch` - pull live GitHub traffic
@@ -36,13 +37,13 @@ Run `gitlytics --help` for the live command list. Current commands:
 - `report` - maintainer digest from local CSV archives
 - `analyze` - offline Git analysis (velocity, bus factor, churn)
 - `audit` - pure-Git repository audit
-- `hook` - install, remove, or run coding-agent pre-edit hooks
+- `hook` - install, remove, or run coding-agent pre-edit hooks (`hook install --agent cursor|claude|codex|all`)
 - `test-impact` - map changed files to impacted tests
 - `mcp` - local stdio MCP server and offline diagnostics
-- `release-check` - pre-release readiness and Python plus JS/TS exported-symbol diffs
+- `release-check` - pre-release readiness, `--expected-base-sha` guard, and Python plus JS/TS exported-symbol diffs
 - `coverage` - parse LCOV or Cobertura and upload a compact summary
 - `setup` (alias `install-mcp`) - detect coding agents and configure MCP
-- `init` - reversible, digest-verified coding-agent MCP setup
+- `init` - reversible, digest-verified coding-agent MCP setup (preview exits `2`, `--dry-run` exits `0`; `--apply` prints a first-run local summary)
 - `context` - bounded offline context packet
 - `explain-risk` - explain offline risk signals
 - `changes` - summarize changed files and impacted tests
@@ -54,7 +55,9 @@ Run `gitlytics --help` for the live command list. Current commands:
 - `workspace` - register and analyze explicit local repository roots
 - `vault` - inspect, back up, restore, import, export, repair, or migrate CSV vaults
 
-Stdout carries tables and success payloads. Stderr carries errors and warnings. Exit codes: `0` success, `1` runtime or upstream error, `2` invalid input.
+Stdout carries tables and success payloads. Stderr carries errors and warnings. Exit codes: `0` success, `1` runtime or upstream error, `2` invalid input (or unapplied `gitlytics init` preview without `--dry-run`).
+
+Offline Git intelligence uses a bounded in-memory HEAD/index-pure read-only Git subprocess cache (`128` entries, `4 MB` max entry, `16 MB` total). Set `GITLYTICS_GIT_CACHE=0` to disable it.
 
 `gitlytics coverage upload` requires the `GITLYTICS_API_KEY` environment variable. Zero-secret OIDC coverage upload is the GitHub Action path (`ameyachopade/gitlytics/gate@main` with `coverage-file`).
 
@@ -67,7 +70,7 @@ Diagnostics: `gitlytics mcp check --json`, `gitlytics mcp list-tools --json`, `g
 Toolsets: `vault`, `git`, `widgets` (or `all`). 11 tools:
 
 - vault: `local_vault_summary`, `local_query_csv_vault`, `local_fetch_traffic`, `local_sync_archive`, `local_star_history`
-- git: `local_repo_analyze`, `local_gate_check`, `local_release_check`, `local_repo_audit`, `local_test_impact`
+- git: `local_repo_analyze`, `local_gate_check`, `local_release_check` (supports `expected_base_sha` and `expected_head_sha`), `local_repo_audit`, `local_test_impact`
 - widgets: `local_widget_embed`
 
 5 resources:

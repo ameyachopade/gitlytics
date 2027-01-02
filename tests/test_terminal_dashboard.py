@@ -101,7 +101,8 @@ def test_terminal_dashboard_interactive_missing_extra_prints_install_hint(
     assert rc == 0
     captured = capsys.readouterr()
     combined = captured.out + captured.err
-    assert 'pip install "gitlytics[terminal]"' in combined
+    assert "Interactive TUI is not included in gitlytics[terminal]" in combined
+    assert 'pip install "gitlytics[terminal]"' not in combined
     assert "Overview" in captured.out
 
 

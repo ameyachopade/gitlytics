@@ -208,11 +208,12 @@ def _install_single_agent(
         status = "added"
 
     if dry_run:
+        verb = "add" if status == "added" else "update" if status == "updated" else status
         return {
             "agent": agent,
             "status": status,
             "path": str(config_path),
-            "detail": f"[dry-run] Would {status} Gitlytics hook in {config_path}.",
+            "detail": f"[dry-run] Would {verb} Gitlytics hook in {config_path}.",
         }
 
     _backup_once(config_path)

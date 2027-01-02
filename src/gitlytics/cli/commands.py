@@ -218,6 +218,7 @@ def _cmd_dashboard(args, token: str | None) -> None:
             token=token,
             data_dir=args.data_dir,
             stream=sys.stderr,
+            public_bind=bool(args.public_bind),
         )
     except ImportError as exc:
         _err(f"❌ Error: {exc}")

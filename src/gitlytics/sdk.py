@@ -250,6 +250,7 @@ def serve_dashboard(
     token: str = None,
     data_dir: str = None,
     stream=None,
+    public_bind: bool = False,
 ):
     """
     Start the local React + FastAPI dashboard server (requires ``gitlytics[dashboard]``).
@@ -260,7 +261,17 @@ def serve_dashboard(
         token: Optional GitHub token to pre-authenticate a loopback session.
         data_dir: Optional directory containing archived ``traffic_*.csv`` files.
         stream: Output stream for startup warnings (defaults to ``sys.stdout``).
+        public_bind: Must be ``True`` to bind on a non-loopback address (defaults to ``False``).
     """
+    loopback = host in ("127.0.0.1", "::1", "localhost")
+    if not loopback and not public_bind:
+        raise ValueError(
+            "Pass public_bind=True to listen on a non-loopback address (default is 127.0.0.1)."
+        )
+    if public_bind and host == "127.0.0.1":
+        host = "0.0.0.0"
+        loopback = False
+
     # Import uvicorn lazily so the base install never requires dashboard extras.
     try:
         import uvicorn
@@ -282,7 +293,6 @@ def serve_dashboard(
     orig_allow_env_token = os.environ.get("GITLYTICS_ALLOW_ENV_TOKEN")
     orig_loopback_only = os.environ.get("GITLYTICS_LOOPBACK_ONLY")
     try:
-        loopback = host in ("127.0.0.1", "::1", "localhost")
         if loopback:
             # Mark loopback binds explicitly so pure-local CSV vault and .git
             # analysis work with zero GitHub tokens while shared binds still require auth.
